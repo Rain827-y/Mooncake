@@ -46,7 +46,6 @@ struct Registration {
     MemberState state{MemberState::Pending};
     std::string segment{};
     uint64_t generation{};
-    GvaRegion linkRegion{};
     std::map<uint64_t, GvaRegion> regions{};
     std::unordered_set<uint64_t> revokedRegions{};
     bool leavePrepared = false;
@@ -180,15 +179,7 @@ Status SendToPeersInParallel(MemoryEngineRpc &rpc, MemoryRpc op, const std::vect
 
 SharedPeer BuildSharedPeer(const Registration &target, const Registration &owner)
 {
-    SharedPeer peer{owner.rank, std::max(target.generation, owner.generation), owner.segment, owner.linkRegion, {}};
-    peer.regions.reserve(owner.regions.size());
-    for (const auto &entry : owner.regions) {
-        const auto &region = entry.second;
-        if (!region.revoking) {
-            peer.regions.push_back(region);
-        }
-    }
-    return peer;
+    return {owner.rank, std::max(target.generation, owner.generation), owner.segment, {}};
 }
 
 PeerCallback UnshareRequest(const Registration &target, const Registration &owner)
@@ -512,10 +503,6 @@ Status MemoryEngineServer::Impl::PrepareJoin(const JoinRequest &request, Registr
     }
 
     if (current.state == MemberState::Registered) {
-        if ((mLayout.worldSize > 1) != (request.linkRegion.size != 0)) [[unlikely]] {
-            return Status::InvalidArgument("MemoryEngine Join link region does not match the rank layout");
-        }
-        current.linkRegion = request.linkRegion;
         current.segment = request.segment;
         current.generation = ++mGeneration;
     }
@@ -538,22 +525,33 @@ Status MemoryEngineServer::Impl::SharePeersForJoin(const Registration &member, c
     std::vector<PeerCallback> calls;
     calls.reserve(peers.size() + 1);
     SharePeersRequest joinerRequest{member.id, {}};
+    SharePeersRequest existingRegions{member.id, {}};
     joinerRequest.peers.reserve(peers.size());
     for (const auto &peer : peers) {
         auto request = EncodeSharePeersRequest({peer.id, {BuildSharedPeer(peer, member)}});
         calls.push_back({{peer.callback, std::move(request)}, peer.rank, member.rank});
-        joinerRequest.peers.push_back(BuildSharedPeer(member, peer));
+        auto shared = BuildSharedPeer(member, peer);
+        joinerRequest.peers.push_back(shared);
+        for (const auto &[address, region] : peer.regions) {
+            if (!region.revoking) {
+                shared.regions.push_back(region);
+            }
+        }
+        if (!shared.regions.empty()) {
+            existingRegions.peers.push_back(std::move(shared));
+        }
     }
     calls.push_back({{member.callback, EncodeSharePeersRequest(joinerRequest)}, member.rank, std::nullopt});
 
-    // Both sides must start mapping before either side can wait for P2P readiness.
-    const auto status = SendToPeersInParallel(mRpc, MemoryRpc::SharePeers, calls, Clock::now() + JOIN_TIMEOUT);
-    if (!status.ok()) [[unlikely]] {
-        LOG(ERROR) << "Failed to share MemoryEngine regions during Join, registration ID:" << member.id
-                   << ", rank:" << member.rank << ", peer count:" << peers.size()
-                   << ", status:" << static_cast<uint16_t>(status.code()) << ".";
+    // Start both directions before waiting for peer readiness. Map existing slices only after both sides acknowledge.
+    const auto deadline = Clock::now() + JOIN_TIMEOUT;
+    CHECK_STATUS(SendToPeersInParallel(mRpc, MemoryRpc::SharePeers, calls, deadline));
+    if (existingRegions.peers.empty()) {
+        return Status::OK();
     }
-    return status;
+    const PeerCallback mapExisting{{member.callback, EncodeSharePeersRequest(existingRegions)}, member.rank,
+                                   std::nullopt};
+    return SendToPeersInParallel(mRpc, MemoryRpc::SharePeers, {mapExisting}, deadline);
 }
 
 Status MemoryEngineServer::Impl::RollbackJoin(const Registration &member, const std::vector<Registration> &peers)
@@ -573,7 +571,6 @@ Status MemoryEngineServer::Impl::RollbackJoin(const Registration &member, const 
     }
     std::lock_guard lock(mMutex);
     auto &current = mRegistrations.at(member.id);
-    current.linkRegion = {};
     current.state = MemberState::Registered;
     return Status::OK();
 }

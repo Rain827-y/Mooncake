@@ -33,11 +33,15 @@ namespace {
 
 constexpr uint64_t BATCH_COPY_TIMEOUT_MS = 30000;
 constexpr int REGISTRATION_ID_WORDS = 4;
+// MemFabric peer preparation uses this reserved address and size through TENT.
+constexpr uintptr_t MEMFABRIC_PEER_CONTROL_GVA = 1;
+constexpr size_t MEMFABRIC_PEER_CONTROL_SIZE = 1;
 #ifdef USE_MEMFABRIC
 constexpr char TENT_METADATA_TYPE[] = "metadata_type";
 constexpr char TENT_METADATA_SERVERS[] = "metadata_servers";
 constexpr char TENT_MEMFABRIC_ENABLED[] = "transports/memfabric/enable";
 constexpr char TENT_GVA_CONFIG[] = "transports/memfabric/gva";
+constexpr char MEMFABRIC_PEER_CONTROL_READY_KEY[] = "transports/memfabric/gva/peer_control_ready";
 #endif
 
 struct ClientOptions {
@@ -63,7 +67,6 @@ struct PeerMapping {
 };
 
 enum class RegionState { Pending, Published, Revoking, Retired };
-enum class RegionRole { User, JoinLink };
 
 struct LocalRegion {
     size_t size{};
@@ -169,15 +172,14 @@ struct MemoryEngine::Impl {
     Status UnsharePeer(const json &payload);
     Status OpenSharedPeer(const std::string &id, uint32_t rank, uint64_t generation, const std::string &segmentName);
     Status ValidatePeerRequest(const std::string &id, uint32_t rank) const;
-    Status MapPeerRegion(uint32_t rank, PeerMapping &peer, const GvaRegion &region,
-                         RegionRole role = RegionRole::User);
+    Status MapPeerRegion(uint32_t rank, PeerMapping &peer, const GvaRegion &region);
     Status UpdatePeerRegion(const json &payload, PeerRegionAction action);
     Status RevokePeerRegion(uint32_t rank, PeerMapping &peer, const GvaRegion &region);
     Status DrainPeerMappings(PeerMapping &peer);
     Status ClosePeer(PeerMapping &peer);
     bool RemoveRemoteCopyRegion(SegmentID segmentId, uint64_t address);
     Status DestroyTent();
-    Status AllocateLocal(size_t size, MemoryEngineMemType type, GvaRegion &region, RegionRole role = RegionRole::User);
+    Status AllocateLocal(size_t size, MemoryEngineMemType type, GvaRegion &region);
     Status SendRegionUpdateToServer(const GvaRegion &region, RegionUpdateAction action);
     Status ReleaseLocal(uint64_t address, LocalRegion &local, bool releaseMemory);
     Status ReconcileAllocation();
@@ -190,7 +192,6 @@ struct MemoryEngine::Impl {
     std::mutex mPeerMutex;
     std::shared_ptr<const Config> mConfig;
     Layout mLayout;
-    GvaRegion mJoinLink{};
     std::optional<uint32_t> mRequestedRank;
     uint32_t mRank{};
     std::string mServer;
@@ -301,18 +302,25 @@ Status MemoryEngine::Impl::CreateTransferEngine(const Config &config, uint64_t g
     native->set(TENT_METADATA_TYPE, "p2p");
     native->set(TENT_METADATA_SERVERS, "");
     native->set(TENT_MEMFABRIC_ENABLED, true);
-    const json gva{{"enabled", true}, {"rank", mRank}, {"rank_count", mLayout.worldSize},
+    const json gva{{"enabled", true}, {"peer_control", mLayout.worldSize > 1},
+                   {"rank", mRank}, {"rank_count", mLayout.worldSize},
                    {"dram_window", mLayout.hostWindow / GIB}, {"hbm_window", mLayout.deviceWindow / GIB}};
     for (const auto &[key, value] : gva.items()) {
         native->set(std::string(TENT_GVA_CONFIG) + '/' + key, value);
     }
     native->set(MEMFABRIC_GVA_RESERVE_BASE_KEY, gvaBase);
+    native->set(MEMFABRIC_PEER_CONTROL_READY_KEY, false);
 
     auto tent = std::unique_ptr<TransferEngine>(new (std::nothrow) TransferEngine(native));
     if (!tent || !tent->available()) [[unlikely]] {
         LOG(ERROR) << "Failed to initialize MemoryEngine TENT instance, registration ID:" << mId
                    << ", rank:" << mRank << ".";
         return Status::InternalError("Could not initialize the MemoryEngine TENT instance");
+    }
+    if (mLayout.worldSize > 1 && !native->get(MEMFABRIC_PEER_CONTROL_READY_KEY, false)) [[unlikely]] {
+        LOG(ERROR) << "MemFabric peer control initialization failed, registration ID:" << mId
+                   << ", rank:" << mRank << ".";
+        return Status::InvalidEntry("MemFabric peer control is unavailable");
     }
     // TENT can reload MC_TENT_CONF in its constructor. Check the effective layout.
     const auto effective = native->get(TENT_GVA_CONFIG, json::object());
@@ -370,7 +378,9 @@ Status MemoryEngine::Impl::ClosePeer(PeerMapping &peer)
                 --peer.liveRegions;
             }
         }
-        CHECK_STATUS(DrainPeerMappings(peer));
+        auto *controlGva = reinterpret_cast<void *>(MEMFABRIC_PEER_CONTROL_GVA);
+        CHECK_STATUS(mTent->unmapRemoteMemory(peer.segmentId, controlGva, MEMFABRIC));
+        peer.regions.clear();
         peer.liveRegions = 0;
         CHECK_STATUS(mTent->closeSegment(peer.segmentId));
         peer.segmentId = LOCAL_SEGMENT_ID;
@@ -415,7 +425,7 @@ Status MemoryEngine::Impl::OpenSharedPeer(const std::string &id, uint32_t rank, 
     return Status::OK();
 }
 
-Status MemoryEngine::Impl::MapPeerRegion(uint32_t rank, PeerMapping &peer, const GvaRegion &region, RegionRole role)
+Status MemoryEngine::Impl::MapPeerRegion(uint32_t rank, PeerMapping &peer, const GvaRegion &region)
 {
     if (peer.revokedRegions.contains(region.address)) [[unlikely]] {
         LOG(ERROR) << "MemoryEngine peer region was revoked, registration ID:" << mId
@@ -431,14 +441,12 @@ Status MemoryEngine::Impl::MapPeerRegion(uint32_t rank, PeerMapping &peer, const
     if (mapped.mapped) {
         return Status::OK();
     }
-    if (role == RegionRole::User) {
-        const auto next = mRemoteCopyRegions.lower_bound(region.address);
-        if ((next != mRemoteCopyRegions.end() && next->first - region.address < region.size) ||
-            FindCopyRegion(mRemoteCopyRegions, region.address)) [[unlikely]] {
-            LOG(ERROR) << "MemoryEngine remote region overlaps a mapped region, registration ID:" << mId
-                       << ", rank:" << mRank << ", peer rank:" << rank << ", bytes:" << region.size << ".";
-            return Status::InvalidEntry("MemoryEngine remote GVA routing would be ambiguous");
-        }
+    const auto next = mRemoteCopyRegions.lower_bound(region.address);
+    if ((next != mRemoteCopyRegions.end() && next->first - region.address < region.size) ||
+        FindCopyRegion(mRemoteCopyRegions, region.address)) [[unlikely]] {
+        LOG(ERROR) << "MemoryEngine remote region overlaps a mapped region, registration ID:" << mId
+                   << ", rank:" << mRank << ", peer rank:" << rank << ", bytes:" << region.size << ".";
+        return Status::InvalidEntry("MemoryEngine remote GVA routing would be ambiguous");
     }
     // The default transport selection refreshes metadata when the region is missing from the cache.
     const auto status = mTent->mapRemoteMemory(peer.segmentId, reinterpret_cast<void *>(region.address), region.size);
@@ -450,9 +458,7 @@ Status MemoryEngine::Impl::MapPeerRegion(uint32_t rank, PeerMapping &peer, const
     }
     mapped.mapped = true;
     ++peer.liveRegions;
-    if (role == RegionRole::User) {
-        mRemoteCopyRegions.emplace(region.address, RemoteCopyRegion{region.size, peer.segmentId});
-    }
+    mRemoteCopyRegions.emplace(region.address, RemoteCopyRegion{region.size, peer.segmentId});
     return Status::OK();
 }
 
@@ -497,7 +503,10 @@ Status MemoryEngine::Impl::SharePeers(const json &payload)
     for (const auto &shared : request.peers) {
         CHECK_STATUS(OpenSharedPeer(request.id, shared.rank, shared.generation, shared.segment));
         auto &peer = mPeers.at(shared.rank);
-        CHECK_STATUS(MapPeerRegion(shared.rank, peer, shared.linkRegion, RegionRole::JoinLink));
+        if (shared.regions.empty()) {
+            auto *controlGva = reinterpret_cast<void *>(MEMFABRIC_PEER_CONTROL_GVA);
+            CHECK_STATUS(mTent->mapRemoteMemory(peer.segmentId, controlGva, MEMFABRIC_PEER_CONTROL_SIZE, MEMFABRIC));
+        }
         for (const auto &region : shared.regions) {
             CHECK_STATUS(MapPeerRegion(shared.rank, peer, region));
         }
@@ -532,17 +541,13 @@ Status MemoryEngine::Impl::Join()
     if (!mTent) {
         CHECK_STATUS(InitializeRegistration());
     }
-    const PeerCall server{mServer, EncodeJoinRequest({mId, mTent->getSegmentName(), mJoinLink})};
+    const PeerCall server{mServer, EncodeJoinRequest({mId, mTent->getSegmentName()})};
     mJoinAttempted = true;
     const auto status = CallControl(mRpc, MemoryRpc::Join, server, Clock::now() + JOIN_TIMEOUT + RPC_TIMEOUT);
     if (!status.ok()) [[unlikely]] {
         LOG(ERROR) << "MemoryEngine Join request failed, registration ID:" << mId << ", rank:" << mRank
                    << ", status:" << static_cast<uint16_t>(status.code()) << ".";
         return status;
-    }
-    if (mJoinLink.size) {
-        mLocalRegions.at(mJoinLink.address).state = RegionState::Published;
-        ++mLiveRegions;
     }
     mJoined = true;
     return Status::OK();
@@ -557,11 +562,10 @@ Status MemoryEngine::Impl::Leave()
     return ReleaseMembership();
 }
 
-Status MemoryEngine::Impl::AllocateLocal(size_t size, MemoryEngineMemType type, GvaRegion &region, RegionRole role)
+Status MemoryEngine::Impl::AllocateLocal(size_t size, MemoryEngineMemType type, GvaRegion &region)
 {
     MemoryOptions options;
     options.location = type == MemoryEngineMemType::Host ? "cpu" : "npu";
-    options.internal = role == RegionRole::JoinLink;
     void *memory = nullptr;
     options.type = MEMFABRIC;
     auto status = mTent->allocateLocalMemory(&memory, size, options);
@@ -740,9 +744,8 @@ Status MemoryEngine::Impl::Free(void *address)
     }
     const auto key = reinterpret_cast<uint64_t>(address);
     const auto found = mLocalRegions.find(key);
-    if (found == mLocalRegions.end() || mFailedAllocation == key || key == mJoinLink.address) [[unlikely]] {
-        const char *reason = found == mLocalRegions.end() ? "base not owned" :
-                             key == mJoinLink.address ? "internal link region" : "rollback pending";
+    if (found == mLocalRegions.end() || mFailedAllocation == key) [[unlikely]] {
+        const char *reason = found == mLocalRegions.end() ? "base not owned" : "rollback pending";
         LOG(WARNING) << "MemoryEngine Free rejected an allocation, registration ID:" << mId << ", rank:" << mRank
                      << ", reason:" << reason << ".";
         return Status::InvalidArgument("MemoryEngine Free requires a user allocation base");
@@ -759,7 +762,8 @@ MemoryEngineCopyResult MemoryEngine::Impl::PlanCopy(const MemoryEngineCopyEntry 
 {
     const auto sourceAddress = reinterpret_cast<uint64_t>(entry.src);
     const auto targetAddress = reinterpret_cast<uint64_t>(entry.dst);
-    if (!entry.src || !entry.dst || !entry.size || entry.size > std::numeric_limits<size_t>::max() ||
+    if (!entry.src || !entry.dst || sourceAddress == MEMFABRIC_PEER_CONTROL_GVA ||
+        targetAddress == MEMFABRIC_PEER_CONTROL_GVA || !entry.size || entry.size > std::numeric_limits<size_t>::max() ||
         entry.size > UINT64_MAX - std::max(sourceAddress, targetAddress)) [[unlikely]] {
         return MemoryEngineCopyResult::InvalidArgument;
     }
@@ -883,7 +887,6 @@ Status MemoryEngine::Impl::DestroyTent()
     mRetired.clear();
     mFailedAllocation.reset();
     mLiveRegions = 0;
-    mJoinLink = {};
     mTent.reset();
     return Status::OK();
 }
@@ -967,10 +970,6 @@ Status MemoryEngine::Impl::ConfirmRegistration()
     RegisterResponse response;
     CHECK_STATUS(Register(mRequestedRank, response));
     CHECK_STATUS(CreateTransferEngine(*mConfig, response.gvaBase));
-    if (mLayout.worldSize > 1) {
-        const auto type = mLayout.deviceWindow ? MemoryEngineMemType::Device : MemoryEngineMemType::Host;
-        CHECK_STATUS(AllocateLocal(JOIN_LINK_BYTES, type, mJoinLink, RegionRole::JoinLink));
-    }
     const auto status = Call(mRpc, mServer, MemoryRpc::Confirm, EncodeConfirmRequest({mId, mRank}));
     if (!status.ok()) [[unlikely]] {
         LOG(ERROR) << "MemoryEngine Confirm request failed, registration ID:" << mId << ", rank:" << mRank
