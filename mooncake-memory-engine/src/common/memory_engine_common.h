@@ -39,8 +39,10 @@ inline constexpr char CONFIG_SECTION[] = "memory_engine";
 inline constexpr char CONFIG_ENABLED[] = "memory_engine/enabled";
 inline constexpr char CONFIG_SERVER_URL[] = "memory_engine/server_url";
 inline constexpr char CONFIG_WORLD_SIZE[] = "memory_engine/world_size";
-inline constexpr char CONFIG_HOST_MEM_MAX[] = "memory_engine/host_mem_max";
-inline constexpr char CONFIG_DEVICE_MEM_MAX[] = "memory_engine/device_mem_max";
+inline constexpr char CONFIG_HOST_MEM_MAX_GIB[] =
+    "memory_engine/host_mem_max_gib";
+inline constexpr char CONFIG_DEVICE_MEM_MAX_GIB[] =
+    "memory_engine/device_mem_max_gib";
 inline constexpr char CONFIG_AUTO_RANKING[] = "memory_engine/auto_ranking";
 inline constexpr char CONFIG_LOCAL_RANK[] = "memory_engine/local_rank";
 inline constexpr char CONFIG_CLIENT_HOST[] = "memory_engine/client_host";
@@ -158,8 +160,7 @@ Status ParseEndpoint(std::string url, Endpoint &endpoint);
 bool ValidWindow(uint64_t window);
 Status ValidateLayout(const Layout &layout);
 Status ReadLayout(const json &worldSize, const json &hostWindow, const json &deviceWindow, Layout &layout);
-Status ReadLayout(const Config &config, const char *worldSizeKey, const char *hostWindowKey,
-                  const char *deviceWindowKey, Layout &layout);
+Status ReadLayout(const Config &config, Layout &layout);
 
 json EncodeRegisterRequest(const RegisterRequest &request);
 Status DecodeRegisterRequest(const json &payload, RegisterRequest &request);

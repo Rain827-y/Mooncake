@@ -51,9 +51,18 @@ TEST(MemoryEngineConfigTest, RejectsInvalidLayoutAndExplicitRank) {
     config.set(config_keys::CONFIG_WORLD_SIZE, WORLD_SIZE);
     std::unique_ptr<MemoryEngine> engine;
     EXPECT_TRUE(MemoryEngine::Create(config, &engine).IsInvalidArgument());
-    config.set(config_keys::CONFIG_DEVICE_MEM_MAX, GIB - 1);
+    config.set(config_keys::CONFIG_DEVICE_MEM_MAX_GIB, 0.5);
     EXPECT_TRUE(MemoryEngine::Create(config, &engine).IsInvalidArgument());
-    config.set(config_keys::CONFIG_DEVICE_MEM_MAX, GIB);
+    constexpr uint64_t ONE_PIB_IN_GIB = 1ULL << 20;
+    config.set(config_keys::CONFIG_DEVICE_MEM_MAX_GIB, ONE_PIB_IN_GIB);
+    EXPECT_TRUE(MemoryEngine::Create(config, &engine).IsInvalidArgument());
+    config.set(config_keys::CONFIG_DEVICE_MEM_MAX_GIB, 1);
+    constexpr uint64_t HOST_GIB = 3;
+    config.set(config_keys::CONFIG_HOST_MEM_MAX_GIB, HOST_GIB);
+    Layout layout;
+    ASSERT_TRUE(ReadLayout(config, layout).ok());
+    EXPECT_EQ(layout.hostWindow, HOST_GIB * GIB);
+    EXPECT_EQ(layout.deviceWindow, GIB);
     config.set(config_keys::CONFIG_AUTO_RANKING, false);
     config.set(config_keys::CONFIG_LOCAL_RANK, WORLD_SIZE);
     EXPECT_TRUE(MemoryEngine::Create(config, &engine).IsInvalidArgument());
@@ -67,7 +76,7 @@ class MemoryEngineServerTest : public ::testing::Test {
         mConfig.set(config_keys::CONFIG_SERVER_URL, mEndpoint);
         mConfig.set(config_keys::CONFIG_CLIENT_HOST, LOOPBACK);
         mConfig.set(config_keys::CONFIG_WORLD_SIZE, WORLD_SIZE);
-        mConfig.set(config_keys::CONFIG_DEVICE_MEM_MAX, GIB);
+        mConfig.set(config_keys::CONFIG_DEVICE_MEM_MAX_GIB, 1);
         const auto started = mServer.Start(mConfig);
         ASSERT_TRUE(started.ok()) << started;
     }

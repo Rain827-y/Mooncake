@@ -113,8 +113,7 @@ Status ReadClientOptions(const Config &config, ClientOptions &options)
         return Status::NotImplemented("MemoryEngine is disabled");
     }
     CHECK_STATUS(ParseEndpoint(config.get(config_keys::CONFIG_SERVER_URL, ""), options.server));
-    CHECK_STATUS(ReadLayout(config, config_keys::CONFIG_WORLD_SIZE, config_keys::CONFIG_HOST_MEM_MAX,
-                            config_keys::CONFIG_DEVICE_MEM_MAX, options.layout));
+    CHECK_STATUS(ReadLayout(config, options.layout));
     CHECK_STATUS(ValidateLayout(options.layout));
     if (!config.get(config_keys::CONFIG_AUTO_RANKING, true)) {
         const auto rank =

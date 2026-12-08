@@ -2,8 +2,8 @@
     "memory_engine": {
         "server_url": "127.0.0.1:29557",
         "world_size": 1,
-        "host_mem_max": 0,
-        "device_mem_max": 1073741824,
+        "host_mem_max_gib": 1,
+        "device_mem_max_gib": 0,
         "client_host": "127.0.0.1"
     }
 }

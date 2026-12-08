@@ -217,11 +217,26 @@ Status ReadLayout(const json &worldSize, const json &hostWindow, const json &dev
     return Status::OK();
 }
 
-Status ReadLayout(const Config &config, const char *worldSizeKey, const char *hostWindowKey,
-                  const char *deviceWindowKey, Layout &layout)
-{
-    return ReadLayout(config.get(worldSizeKey, json(0)), config.get(hostWindowKey, json(0)),
-                      config.get(deviceWindowKey, json(0)), layout);
+Status ReadLayout(const Config &config, Layout &layout) {
+    constexpr uint64_t MAX_WINDOW_GIB = (MAX_WINDOW - 1) / GIB;
+    const auto hostGib =
+        ReadUnsigned(config.get(config_keys::CONFIG_HOST_MEM_MAX_GIB, json(0)),
+                     MAX_WINDOW_GIB);
+    const auto deviceGib = ReadUnsigned(
+        config.get(config_keys::CONFIG_DEVICE_MEM_MAX_GIB, json(0)),
+        MAX_WINDOW_GIB);
+    if (!hostGib || !deviceGib) {
+        return Status::InvalidArgument(
+            "MemoryEngine windows must be nonnegative integer GiB values below "
+            "1 PiB");
+    }
+    const auto ranks = ReadUnsigned(
+        config.get(config_keys::CONFIG_WORLD_SIZE, json(0)), MAX_RANKS);
+    if (!ranks) {
+        return Status::InvalidArgument("Invalid MemoryEngine world size");
+    }
+    layout = {static_cast<uint32_t>(*ranks), *hostGib * GIB, *deviceGib * GIB};
+    return Status::OK();
 }
 
 json EncodeRegisterRequest(const RegisterRequest &request)
