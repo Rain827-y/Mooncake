@@ -494,8 +494,10 @@ Status MemoryEngineServer::Impl::PrepareJoin(const JoinRequest &request, Registr
     auto &current = found->second;
     if (current.state == MemberState::Joined) {
         if (current.segment != request.segment) {
-            LOG(WARNING) << "MemoryEngine Join rank already uses another segment, registration ID:" << request.id
-                         << ", rank:" << current.rank << ", generation:" << current.generation << ".";
+            LOG(ERROR) << "MemoryEngine Join rank already uses another "
+                          "segment, registration ID:"
+                       << request.id << ", rank:" << current.rank
+                       << ", generation:" << current.generation << ".";
             return Status::InvalidEntry("MemoryEngine rank already joined with another segment");
         }
         member = current;
