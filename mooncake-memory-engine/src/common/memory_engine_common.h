@@ -52,9 +52,9 @@ inline constexpr char CONFIG_CLIENT_HOST[] = "memory_engine/client_host";
 enum class MemoryRpc {
     Register = 100,
     Confirm,
-    Cancel = 103, // Keep existing RPC IDs stable.
+    Cancel,
     Join,
-    UnsharePeer = 106, // 105 was SharePeer.
+    UnsharePeer,
     BeginLeave,
     FinishLeave,
     PublishRegion,
