@@ -108,6 +108,11 @@ if (USE_UBSHMEM)
   add_subdirectory(ubshmem-allocator)
 endif()
 
+option(USE_MEMFABRIC_BM "Build the MemFabric Big Memory wrapper" OFF)
+if(USE_MEMFABRIC_BM)
+  add_subdirectory(bm)
+endif()
+
 if (USE_TENT)
   add_subdirectory(tent)
 endif()
