@@ -5,6 +5,8 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
+#include "environ.h"
+#include "environment_variables.h"
 #include "segment/status.h"
 #include "nof/nof_runtime.h"
 
@@ -1351,6 +1353,31 @@ std::shared_ptr<NVMeoFInitiator> Client::GetNofInitiatorForTesting() const {
     return nof_initiator_;
 }
 
+tl::expected<void, ErrorCode> Client::InitKeyValueBackend() {
+    const auto name = Environ::ReadOr(
+        KeyValueStorageEnvironmentVariables::MC_STORE_KV_BACKEND,
+        std::string{});
+    if (name.empty()) return {};
+
+    std::unique_ptr<KeyValueStorageBackend> backend;
+    if (name == "mock_file_per_key") {
+        backend = std::make_unique<FilePerKeyBackend>();
+    } else if (name == "mock_bucket") {
+        backend = std::make_unique<BucketKeyValueBackend>();
+    } else {
+        LOG(ERROR) << "Unknown MC_STORE_KV_BACKEND=" << name << ".";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (tenant_id() != TenantId::kDefaultValue) {
+        LOG(ERROR) << "Mock KV storage requires the default tenant.";
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    key_value_backend_ = std::move(backend);
+    LOG(WARNING) << "Mock KV backend " << name
+                 << " discards writes and always reports misses.";
+    return {};
+}
+
 tl::expected<void, ErrorCode> Client::InitSharedNvmeKv() {
     const char* path = std::getenv("MOONCAKE_SHARED_NVME_KV_CONFIG");
     if (!path || !*path) {
@@ -1525,13 +1552,10 @@ Client::CreateWithError(const std::string& local_hostname,
         return tl::make_unexpected(CreateFailure{shared_kv.error()});
     }
 
-    auto backend = KeyValueStorageBackend::CreateFromEnvironment();
-    if (!backend) return tl::unexpected(CreateFailure{backend.error()});
-    if (*backend && client->tenant_id() != TenantId::kDefaultValue) {
-        LOG(ERROR) << "Mock KV storage requires the default tenant.";
-        return tl::unexpected(CreateFailure{ErrorCode::NOT_SUPPORTED});
+    auto key_value = client->InitKeyValueBackend();
+    if (!key_value) {
+        return tl::make_unexpected(CreateFailure{key_value.error()});
     }
-    client->key_value_backend_ = std::move(*backend);
 
     // this only performs RPC calls
     if (protocol == "rpc_only") {

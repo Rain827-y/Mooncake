@@ -1322,6 +1322,8 @@ class Client {
         const ReplicateConfig& base_config, size_t active_count,
         std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
 
+    tl::expected<void, ErrorCode> InitKeyValueBackend();
+
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();
 
