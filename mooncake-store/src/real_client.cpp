@@ -59,6 +59,7 @@
 #include "common/result.h"
 #include "rpc_types.h"
 #include "file_storage.h"
+#include "storage/key_value/key_value_storage_backend.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
 #include "uds_transport.h"
@@ -1716,6 +1717,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
+        }
+        if (client_->key_value_backend_ &&
+            file_storage_config.storage_backend_type ==
+                StorageBackendType::kDistributed) {
+            LOG(ERROR) << "MC_STORE_KV_BACKEND conflicts with "
+                          "distributed_storage_backend.";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
@@ -4615,6 +4623,62 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
     return results;
 }
 
+namespace {
+
+// get_batch owns its output buffers. Only this read path needs sizes before
+// it can submit the miss batch to the backend.
+void ReadKeyValueBuffers(
+    KeyValueStorageBackend &backend, const std::vector<ObjectKey> &keys,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &queries,
+    ClientBufferAllocator &allocator,
+    std::vector<std::shared_ptr<BufferHandle>> &results) {
+    std::vector<ObjectKey> misses;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!queries[i] && queries[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+            misses.push_back(keys[i]);
+            indices.push_back(i);
+        }
+    }
+    if (misses.empty()) return;
+    const auto sizes = backend.BatchGetSize(misses);
+    if (sizes.size() != misses.size()) {
+        LOG(ERROR) << "KV BatchGetSize expected " << misses.size()
+                   << " results, got " << sizes.size() << ".";
+        return;
+    }
+
+    std::vector<KeyValueRequest> requests;
+    std::vector<Slice> slices;
+    std::vector<size_t> read_indices;
+    slices.reserve(misses.size());
+    for (size_t i = 0; i < misses.size(); ++i) {
+        if (!sizes[i] || *sizes[i] <= 0 ||
+            static_cast<uint64_t>(*sizes[i]) >
+                std::numeric_limits<size_t>::max()) {
+            continue;
+        }
+        const auto size = static_cast<size_t>(*sizes[i]);
+        auto buffer = allocator.allocate(size);
+        if (!buffer) continue;
+        slices.push_back({buffer->ptr(), size});
+        requests.push_back({misses[i], {&slices.back(), 1}});
+        read_indices.push_back(indices[i]);
+        results[indices[i]] =
+            std::make_shared<BufferHandle>(std::move(*buffer));
+    }
+    if (requests.empty()) return;
+    const auto reads = backend.BatchGet(requests);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (reads.size() != requests.size() || !reads[i] ||
+            *reads[i] != static_cast<int64_t>(slices[i].size)) {
+            results[read_indices[i]].reset();
+        }
+    }
+}
+
+}  // namespace
+
 // Implementation of batch_get_buffer_internal method
 std::vector<std::shared_ptr<BufferHandle>>
 RealClient::batch_get_buffer_internal(
@@ -4738,7 +4802,7 @@ RealClient::batch_get_buffer_internal(
             .total_size = total_size});
     }
 
-    if (valid_ops.empty() && disk_ops.empty()) {
+    if (valid_ops.empty() && disk_ops.empty() && !client_->key_value_backend_) {
         return final_results;
     }
 
@@ -5034,6 +5098,12 @@ RealClient::batch_get_buffer_internal(
         }
     }
 
+    if (client_->key_value_backend_) {
+        auto &allocator = client_buffer_allocator ? client_buffer_allocator
+                                                  : client_buffer_allocator_;
+        ReadKeyValueBuffers(*client_->key_value_backend_, keys, query_results,
+                            *allocator, final_results);
+    }
     return final_results;
 }
 
@@ -7281,8 +7351,17 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
 
     const auto query_results = client_->BatchQuery(keys);
-    return batch_get_into_internal(keys, buffers, sizes, query_results,
-                                   LocalDiskOffloadReader{});
+    auto results = batch_get_into_internal(keys, buffers, sizes, query_results,
+                                           LocalDiskOffloadReader{});
+    if (client_->key_value_backend_) {
+        client_->ReadKeyValueMisses(
+            keys, query_results,
+            [&](size_t i) {
+                return std::vector<Slice>{{buffers[i], sizes[i]}};
+            },
+            [&](size_t i, const auto &result) { results[i] = result; });
+    }
+    return results;
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -9560,7 +9639,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         results.emplace_back(static_cast<int64_t>(total_size));
     }
     // Early return if no valid operations
-    if (valid_operations.empty() && valid_local_disk_ops.empty()) {
+    if (valid_operations.empty() && valid_local_disk_ops.empty() &&
+        !client_->key_value_backend_) {
         return results;
     }
 
@@ -9848,6 +9928,22 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
+    if (client_->key_value_backend_) {
+        client_->ReadKeyValueMisses(
+            keys, query_results,
+            [&](size_t i) {
+                std::vector<Slice> slices;
+                if (all_buffers[i].size() != all_sizes[i].size()) {
+                    return slices;
+                }
+                slices.reserve(all_buffers[i].size());
+                for (size_t j = 0; j < all_buffers[i].size(); ++j) {
+                    slices.push_back({all_buffers[i][j], all_sizes[i][j]});
+                }
+                return slices;
+            },
+            [&](size_t i, const auto &result) { results[i] = result; });
+    }
     return results;
 }
 

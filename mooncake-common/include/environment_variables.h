@@ -150,6 +150,10 @@ struct ClientMetricEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_CLIENT_METRIC_BANDWIDTH);
 };
 
+struct KeyValueStorageEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_KV_BACKEND);
+};
+
 struct DfsEnablementEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_ENABLE_DFS);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_DFS_ENABLED);

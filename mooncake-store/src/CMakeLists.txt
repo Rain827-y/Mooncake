@@ -123,6 +123,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/key_value/file_per_key_backend.cpp
+    storage/key_value/bucket_key_value_backend.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
