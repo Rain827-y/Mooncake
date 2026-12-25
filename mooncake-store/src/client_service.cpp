@@ -5066,8 +5066,29 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
         return results;
     }
 
-    // Return the response directly as it's already in the correct
-    // format
+    if (!key_value_backend_) return response;
+
+    // Only explicit misses fall back to KV. Preserve Master hits and errors.
+    std::vector<ObjectKey> misses;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (response[i] && !*response[i]) {
+            misses.push_back(keys[i]);
+            indices.push_back(i);
+        }
+    }
+    if (misses.empty()) return response;
+
+    auto results = key_value_backend_->BatchIsExist(misses);
+    if (results.size() != misses.size()) {
+        LOG(ERROR) << "KV BatchIsExist expected " << misses.size()
+                   << " results, got " << results.size() << ".";
+        results.assign(misses.size(),
+                       tl::unexpected(ErrorCode::INTERNAL_ERROR));
+    }
+    for (size_t i = 0; i < indices.size(); ++i) {
+        response[indices[i]] = results[i];
+    }
     return response;
 }
 

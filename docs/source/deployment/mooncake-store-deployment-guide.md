@@ -1072,8 +1072,8 @@ For development only, set `MC_STORE_KV_BACKEND` on the client to
 Use the default tenant and leave descriptor-based DFS disabled.
 For ordinary `BatchPut` with `replica_num=1` and `dfs_replica_num=1`, the
 master manages only DRAM. Both mocks acknowledge writes **without storing
-data**. After a master miss, `BatchGet` and single-key `IsExist` also miss
-in the mock. There is no remote copy to read after DRAM eviction.
+data**. After a master miss, `BatchGet`, `IsExist`, and `BatchIsExist` also
+miss in the mock. There is no remote copy to read after DRAM eviction.
 
 (dfs-storage)=
 (store-descriptor-dfs)=
