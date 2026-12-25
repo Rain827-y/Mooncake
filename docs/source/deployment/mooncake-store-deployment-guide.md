@@ -1065,6 +1065,16 @@ client-owned `LOCAL_DISK` SSD offload and descriptor-based `DFS` replicas. Do
 not combine `--root_fs_dir` with `--enable_offload=true`; configure real-client
 SSD offload with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` instead.
 
+### Client-side key-value mocks
+
+For development only, set `MC_STORE_KV_BACKEND` on the client to
+`mock_file_per_key` or `mock_bucket`. Unset or empty disables the mocks.
+Use the default tenant and leave descriptor-based DFS disabled.
+For ordinary `BatchPut` with `replica_num=1` and `dfs_replica_num=1`, the
+master manages only DRAM. Both mocks acknowledge writes **without storing
+data**. After a master miss, `BatchGet` and single-key `IsExist` also miss
+in the mock. There is no remote copy to read after DRAM eviction.
+
 (dfs-storage)=
 (store-descriptor-dfs)=
 ### Descriptor-based DFS Storage

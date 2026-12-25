@@ -41,6 +41,7 @@ struct SharedKvIORequest;
 
 class PutOperation;
 class DistributedStorageBackend;
+class KeyValueStorageBackend;
 class RealClient;
 
 std::optional<size_t> GetTransportRegistrationLimit(
@@ -1271,6 +1272,14 @@ class Client {
         const std::vector<Replica::Descriptor>& replica_list,
         Replica::Descriptor& replica) const;
 
+    // RealClient also filters query misses before the descriptor-based read.
+    using KeyValueReadResult = tl::expected<int64_t, ErrorCode>;
+    void ReadKeyValueMisses(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<tl::expected<QueryResult, ErrorCode>>& queries,
+        const std::function<std::vector<Slice>(size_t)>& destination,
+        const std::function<void(size_t, const KeyValueReadResult&)>& complete);
+
     /**
      * @brief Batch put helper methods for structured approach
      */
@@ -1285,6 +1294,7 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
+    void SubmitKeyValueWrites(std::vector<PutOperation>& ops);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
@@ -1393,6 +1403,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::unique_ptr<KeyValueStorageBackend> key_value_backend_;
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed

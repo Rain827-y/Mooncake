@@ -66,6 +66,7 @@
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/key_value/key_value_storage_backend.h"
 #include "piece_put_validation.h"
 
 namespace mooncake {
@@ -1524,6 +1525,14 @@ Client::CreateWithError(const std::string& local_hostname,
         return tl::make_unexpected(CreateFailure{shared_kv.error()});
     }
 
+    auto backend = KeyValueStorageBackend::CreateFromEnvironment();
+    if (!backend) return tl::unexpected(CreateFailure{backend.error()});
+    if (*backend && client->tenant_id() != TenantId::kDefaultValue) {
+        LOG(ERROR) << "Mock KV storage requires the default tenant.";
+        return tl::unexpected(CreateFailure{ErrorCode::NOT_SUPPORTED});
+    }
+    client->key_value_backend_ = std::move(*backend);
+
     // this only performs RPC calls
     if (protocol == "rpc_only") {
         LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
@@ -1570,13 +1579,49 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     return Get(object_key, query_result.value(), slices);
 }
 
+void Client::ReadKeyValueMisses(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<tl::expected<QueryResult, ErrorCode>>& queries,
+    const std::function<std::vector<Slice>(size_t)>& destination,
+    const std::function<void(size_t, const KeyValueReadResult&)>& complete) {
+    std::vector<size_t> indices;
+    std::vector<std::vector<Slice>> buffers;
+    std::vector<KeyValueRequest> requests;
+    for (size_t i = 0; i < queries.size(); ++i) {
+        if (queries[i] || queries[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
+            continue;
+        }
+        SliceBuffer buffer(destination(i));
+        if (!buffer.ValidatedTotalBytes()) {
+            complete(i, tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        indices.push_back(i);
+        buffers.push_back(std::move(buffer.slices));
+        requests.push_back({keys[i], buffers.back()});
+    }
+    if (requests.empty()) return;
+
+    const auto results = key_value_backend_->BatchGet(requests);
+    if (results.size() != requests.size()) {
+        LOG(ERROR) << "KV BatchGet expected " << requests.size()
+                   << " results, got " << results.size() << ".";
+        for (size_t i : indices) {
+            complete(i, tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+        return;
+    }
+    for (size_t i = 0; i < indices.size(); ++i) {
+        complete(indices[i], results[i]);
+    }
+}
+
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<std::string>& object_keys,
     std::unordered_map<std::string, std::vector<Slice>>& slices) {
     auto batched_query_results = BatchQuery(object_keys);
 
-    // If any queries failed, return error results immediately for failed
-    // queries
+    // Read the leased replicas first, then resolve only Master misses by key.
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_keys.size());
 
@@ -1615,6 +1660,21 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
     }
 
+    if (key_value_backend_) {
+        ReadKeyValueMisses(
+            object_keys, batched_query_results,
+            [&](size_t i) {
+                auto it = slices.find(object_keys[i]);
+                return it == slices.end() ? std::vector<Slice>{} : it->second;
+            },
+            [&](size_t i, const KeyValueReadResult& result) {
+                if (result) {
+                    results[i] = {};
+                } else {
+                    results[i] = tl::unexpected(result.error());
+                }
+            });
+    }
     return results;
 }
 
@@ -3735,6 +3795,41 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     }
 }
 
+void Client::SubmitKeyValueWrites(std::vector<PutOperation>& ops) {
+    std::vector<KeyValueRequest> requests;
+    std::vector<size_t> indices;
+    requests.reserve(ops.size());
+    indices.reserve(ops.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        // Preserve BatchPut's idempotent skip for keys already on Master.
+        if (op.IsResolved() || !NonDfsTransfersSucceeded(op.transfer_summary)) {
+            continue;
+        }
+        requests.push_back({op.key, op.slices});
+        indices.push_back(i);
+    }
+    if (requests.empty()) return;
+
+    const auto results = key_value_backend_->BatchPut(requests);
+    const bool valid = results.size() == requests.size();
+    if (!valid) {
+        LOG(ERROR) << "KV BatchPut expected " << requests.size()
+                   << " results, got " << results.size() << ".";
+    }
+    // Leave successes pending for BatchPutEnd. Retain the DRAM reservation
+    // on failure so FinalizeBatchPut can revoke it.
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (valid && (results[i] ||
+                      results[i].error() == ErrorCode::OBJECT_ALREADY_EXISTS)) {
+            continue;
+        }
+        ops[indices[i]].SetTerminalError(
+            valid ? results[i].error() : ErrorCode::INTERNAL_ERROR,
+            PutOperationState::TRANSFER_FAILED, "KV backend write failed");
+    }
+}
+
 void Client::SubmitSharedKvWrites(std::vector<PutOperation>& ops) {
     std::vector<SharedKvIORequest> requests;
     std::vector<size_t> op_indices;
@@ -4204,12 +4299,24 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
-    if (!config.ValidSessionIds(keys.size()) ||
+    if (keys.size() != batched_slices.size() ||
+        !config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
     ReplicateConfig client_cfg = AttachHostId(config);
+    // Keep the remote write intent local. Master allocates and finalizes
+    // only the DRAM replica, including on a retried BatchPutStart.
+    const bool write_kv = key_value_backend_ && config.dfs_replica_num != 0;
+    if (write_kv) {
+        if (config.dfs_replica_num != 1 || config.replica_num != 1 ||
+            config.nof_replica_num || config.shared_nvme_kv_replica_num) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+        }
+        client_cfg.dfs_replica_num = 0;
+    }
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -4273,7 +4380,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
     SubmitSharedKvWrites(ops);
-    SubmitDfsWrites(ops);
+    if (write_kv) {
+        SubmitKeyValueWrites(ops);
+    } else {
+        SubmitDfsWrites(ops);
+    }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -4903,6 +5014,9 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     auto result = master_client_.ExistKey(key);
+    if (key_value_backend_ && result && !*result) {
+        return key_value_backend_->IsExist(key);
+    }
     return result;
 }
 
