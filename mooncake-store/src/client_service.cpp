@@ -5038,10 +5038,17 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     auto result = master_client_.ExistKey(key);
-    if (key_value_backend_ && result && !*result) {
-        return key_value_backend_->IsExist(key);
+    if (!key_value_backend_ || !result || *result) {
+        return result;
     }
-    return result;
+
+    const auto results = key_value_backend_->BatchIsExist({&key, 1});
+    if (results.size() != 1) {
+        LOG(ERROR) << "KV BatchIsExist expected one result, got "
+                   << results.size() << ".";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return results.front();
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
