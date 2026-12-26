@@ -150,7 +150,7 @@ struct ClientMetricEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_CLIENT_METRIC_BANDWIDTH);
 };
 
-struct KeyValueStorageEnvironmentVariables {
+struct RemoteSharedKVEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_KV_BACKEND);
 };
 

@@ -14,20 +14,20 @@ namespace mooncake {
 
 // One whole value in slice order. The backend owns placement and metadata.
 // Keep keys, slice descriptors and buffers alive until completion.
-struct KeyValueRequest {
+struct RemoteSharedKVRequest {
     std::string_view key;
     std::span<const Slice> slices;
 };
 
-class KeyValueStorageBackend {
+class RemoteSharedKVBackend {
    public:
     using Status = tl::expected<void, ErrorCode>;
     using Bytes = tl::expected<int64_t, ErrorCode>;
     using Exists = tl::expected<bool, ErrorCode>;
-    using Requests = std::span<const KeyValueRequest>;
+    using Requests = std::span<const RemoteSharedKVRequest>;
     using Keys = std::span<const ObjectKey>;
 
-    virtual ~KeyValueStorageBackend() = default;
+    virtual ~RemoteSharedKVBackend() = default;
 
     // A single key is a batch of one. Return one result per input in order.
     // BatchGet returns bytes copied. Missing keys yield OBJECT_NOT_FOUND
@@ -46,7 +46,7 @@ class KeyValueStorageBackend {
     virtual std::future<std::vector<Exists>> BatchIsExistAsync(Keys keys) = 0;
 };
 
-class FilePerKeyBackend final : public KeyValueStorageBackend {
+class FilePerKeyBackend final : public RemoteSharedKVBackend {
    public:
     std::vector<Status> BatchPut(Requests requests) override;
     std::vector<Bytes> BatchGet(Requests requests) override;
@@ -59,7 +59,7 @@ class FilePerKeyBackend final : public KeyValueStorageBackend {
     std::future<std::vector<Exists>> BatchIsExistAsync(Keys keys) override;
 };
 
-class BucketKeyValueBackend final : public KeyValueStorageBackend {
+class BucketKeyValueBackend final : public RemoteSharedKVBackend {
    public:
     std::vector<Status> BatchPut(Requests requests) override;
     std::vector<Bytes> BatchGet(Requests requests) override;

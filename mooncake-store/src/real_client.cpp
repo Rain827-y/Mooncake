@@ -59,7 +59,7 @@
 #include "common/result.h"
 #include "rpc_types.h"
 #include "file_storage.h"
-#include "storage/key_value/key_value_storage_backend.h"
+#include "storage/remote_shared_kv/remote_shared_kv_backend.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
 #include "uds_transport.h"
@@ -1718,7 +1718,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
         }
-        if (client_->key_value_backend_ &&
+        if (client_->remote_shared_kv_backend_ &&
             file_storage_config.storage_backend_type ==
                 StorageBackendType::kDistributed) {
             LOG(ERROR) << "MC_STORE_KV_BACKEND conflicts with "
@@ -4627,8 +4627,8 @@ namespace {
 
 // get_batch owns its output buffers. Only this read path needs sizes before
 // it can submit the miss batch to the backend.
-void ReadKeyValueBuffers(
-    KeyValueStorageBackend &backend, const std::vector<ObjectKey> &keys,
+void ReadRemoteSharedKVBuffers(
+    RemoteSharedKVBackend &backend, const std::vector<ObjectKey> &keys,
     const std::vector<tl::expected<QueryResult, ErrorCode>> &queries,
     ClientBufferAllocator &allocator,
     std::vector<std::shared_ptr<BufferHandle>> &results) {
@@ -4643,12 +4643,12 @@ void ReadKeyValueBuffers(
     if (misses.empty()) return;
     const auto sizes = backend.BatchGetSize(misses);
     if (sizes.size() != misses.size()) {
-        LOG(ERROR) << "KV BatchGetSize expected " << misses.size()
+        LOG(ERROR) << "Remote shared KV BatchGetSize expected " << misses.size()
                    << " results, got " << sizes.size() << ".";
         return;
     }
 
-    std::vector<KeyValueRequest> requests;
+    std::vector<RemoteSharedKVRequest> requests;
     std::vector<Slice> slices;
     std::vector<size_t> read_indices;
     slices.reserve(misses.size());
@@ -4802,7 +4802,8 @@ RealClient::batch_get_buffer_internal(
             .total_size = total_size});
     }
 
-    if (valid_ops.empty() && disk_ops.empty() && !client_->key_value_backend_) {
+    if (valid_ops.empty() && disk_ops.empty() &&
+        !client_->remote_shared_kv_backend_) {
         return final_results;
     }
 
@@ -5098,11 +5099,11 @@ RealClient::batch_get_buffer_internal(
         }
     }
 
-    if (client_->key_value_backend_) {
+    if (client_->remote_shared_kv_backend_) {
         auto &allocator = client_buffer_allocator ? client_buffer_allocator
                                                   : client_buffer_allocator_;
-        ReadKeyValueBuffers(*client_->key_value_backend_, keys, query_results,
-                            *allocator, final_results);
+        ReadRemoteSharedKVBuffers(*client_->remote_shared_kv_backend_, keys,
+                                  query_results, *allocator, final_results);
     }
     return final_results;
 }
@@ -7353,8 +7354,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     const auto query_results = client_->BatchQuery(keys);
     auto results = batch_get_into_internal(keys, buffers, sizes, query_results,
                                            LocalDiskOffloadReader{});
-    if (client_->key_value_backend_) {
-        client_->ReadKeyValueMisses(
+    if (client_->remote_shared_kv_backend_) {
+        client_->ReadRemoteSharedKVMisses(
             keys, query_results,
             [&](size_t i) {
                 return std::vector<Slice>{{buffers[i], sizes[i]}};
@@ -9640,7 +9641,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     }
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty() &&
-        !client_->key_value_backend_) {
+        !client_->remote_shared_kv_backend_) {
         return results;
     }
 
@@ -9928,8 +9929,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
-    if (client_->key_value_backend_) {
-        client_->ReadKeyValueMisses(
+    if (client_->remote_shared_kv_backend_) {
+        client_->ReadRemoteSharedKVMisses(
             keys, query_results,
             [&](size_t i) {
                 std::vector<Slice> slices;
