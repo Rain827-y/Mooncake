@@ -19,8 +19,6 @@ class AcceleratorDevice;
 // all its leases, including those queued for device copies or file I/O.
 class StagingBufferPool {
    public:
-    static constexpr size_t kDirectIOAlignment = 4096;
-
     // Only producers wait for space. The last owner returns the block.
     [[nodiscard]] std::shared_ptr<void> Acquire(
         const device::AcceleratorDevice& accelerator, int32_t device_id,

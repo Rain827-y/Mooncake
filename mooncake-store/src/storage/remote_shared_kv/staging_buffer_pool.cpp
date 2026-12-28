@@ -6,7 +6,6 @@
 #include <glog/logging.h>
 
 #include "client_buffer.h"
-#include "common/client_buffer_allocation.h"
 #include "device/accelerator_device.h"
 #include "storage/remote_shared_kv/staging_buffer_pool.h"
 
@@ -31,13 +30,8 @@ std::shared_ptr<void> StagingBufferPool::Acquire(
     if (bytes == 0 || bytes > std::numeric_limits<int64_t>::max()) {
         return {};
     }
-    // Keep the next direct I/O block aligned even after a partial layer.
-    const auto extent =
-        accelerator.Vendor() == device::AcceleratorVendor::kAscend
-            ? bytes
-            : align_up(bytes, kDirectIOAlignment);
-    auto& arena = extent <= kSmallLimit ? small_ : large_;
-    return arena.Acquire(&accelerator, device_id, extent);
+    auto& arena = bytes <= kSmallLimit ? small_ : large_;
+    return arena.Acquire(&accelerator, device_id, bytes);
 }
 
 std::shared_ptr<void> StagingBufferPool::Arena::Acquire(
@@ -78,26 +72,19 @@ std::shared_ptr<void> StagingBufferPool::Arena::Initialize(
         accelerator->SetContext(id);
     }
     const auto size = std::max(capacity_, bytes);
-    const bool align =
-        accelerator->Vendor() != device::AcceleratorVendor::kAscend;
-    auto space = size + (align ? kDirectIOAlignment : 0);
-    auto pinned = accelerator->AllocatePinnedHost(space);
+    auto pinned = accelerator->AllocatePinnedHost(size);
     if (!pinned.addr) {
         LOG_EVERY_N(ERROR, 100)
             << "Failed to allocate pinned staging buffer, device=" << id
-            << ", bytes=" << space << ".";
+            << ", bytes=" << size << ".";
         return {};
-    }
-    void* base = pinned.addr;
-    if (align) {
-        base = std::align(kDirectIOAlignment, size, base, space);
     }
     if (bytes > capacity_) {
         lease->dedicated = std::move(pinned);
-        return {lease, base};
+        return {lease, lease->dedicated.addr};
     }
 
-    auto allocator = ClientBufferAllocator::create(base, capacity_);
+    auto allocator = ClientBufferAllocator::create(pinned.addr, capacity_);
     lease->block = allocator->allocateExact(bytes);
     if (!lease->block) {
         LOG_EVERY_N(ERROR, 100)

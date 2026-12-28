@@ -1101,17 +1101,14 @@ file. There is no cross-tier transaction or durability guarantee.
 
 Each client has 32 file read workers, 32 file write workers and 16 lookup
 workers. Separate pools of 8 workers each copy data from host to device
-after reads and from device to host before writes. Each direction allows
-up to 64 in-flight staging buffers with a 256 MiB payload budget. A single
-larger key runs alone in that direction. Buffers up to 4 MiB can be cached
-for reuse.
+after reads and from device to host before writes.
 
-Whole-object and range transfers to and from Ascend device memory use
-`aclrtMallocHost` staging buffers and buffered file I/O, even for aligned
-requests. Other transfers use `O_DIRECT` for 4 KiB aligned addresses,
-lengths and offsets, and buffered I/O otherwise. If the kernel rejects a
-direct I/O mapping with `EFAULT`, the client retries the remaining I/O in
-buffered mode on the same file descriptor.
+Whole-object and range reads and writes use buffered file I/O. Host
+buffers need no staging. Device transfers use separate pinned host memory
+pools for reads and writes. Each pool reserves up to 64 MiB for requests
+up to 1 MiB and 192 MiB for larger requests. A request over 192 MiB uses
+a dedicated allocation after other users of the large arena finish.
+
 Use distinct destination ranges for parallel reads. Key-based removal
 covers both tiers. Prefix, regex and global removal are unsupported.
 

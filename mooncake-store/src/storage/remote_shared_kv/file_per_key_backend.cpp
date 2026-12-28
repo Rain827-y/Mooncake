@@ -181,8 +181,8 @@ Bytes FileSize(const std::string& root, std::string_view key) {
     return st.st_size;
 }
 
-Status CreateTemp(File& file, const std::string& path, int flags) {
-    flags |= O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
+Status CreateTemp(File& file, const std::string& path) {
+    constexpr int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
     file.fd = ::open(path.c_str(), flags, 0640);
     if (file.fd < 0 && errno == ENOENT) {
         std::error_code ec;
@@ -214,8 +214,8 @@ struct Publication {
                 << "Temp cleanup failed, errno=" << errno << ".";
         }
     }
-    Status Create(File& file, int flags) {
-        auto status = CreateTemp(file, pending, flags);
+    Status Create(File& file) {
+        auto status = CreateTemp(file, pending);
         owned = status.has_value();
         return status;
     }
@@ -233,16 +233,11 @@ struct Publication {
     }
 };
 
-bool Aligned(size_t value) {
-    return value % StagingBufferPool::kDirectIOAlignment == 0;
-}
-
 struct IoPlan {
     std::vector<iovec> iovs;
     std::vector<device::CopyRange> copies;
     std::shared_ptr<void> staging;
     size_t bytes = 0;
-    bool direct = true;
     const device::AcceleratorDevice* accelerator = nullptr;
     int32_t device_id = -1;
 
@@ -284,8 +279,6 @@ Status IoPlan::Inspect(const Request& request, bool writing, size_t limit,
         if (dev != accelerator || (dev && info.device_id != device_id)) {
             return tl::unexpected(ErrorCode::NOT_SUPPORTED);
         }
-        direct &= Aligned(offset) && Aligned(slice.size) &&
-                  (dev || Aligned(reinterpret_cast<uintptr_t>(slice.ptr)));
         bytes += slice.size;
     }
     return {};
@@ -300,9 +293,6 @@ Status IoPlan::Prepare(const Request& request, bool writing, size_t limit,
     const auto& slices = request.slices;
     char* host = nullptr;
     if (accelerator) {
-        // Ascend pinned mappings can reject direct I/O even when aligned.
-        direct = direct &&
-                 accelerator->Vendor() != device::AcceleratorVendor::kAscend;
         staging = pool.Acquire(*accelerator, device_id, bytes);
         host = static_cast<char*>(staging.get());
         if (!host) {
@@ -366,14 +356,6 @@ Status Transfer(int fd, IoPlan& plan, std::span<const size_t> offsets,
             if (rc < 0 && errno == EINTR) {
                 continue;
             }
-            // A caller can also supply a pinned host mapping directly. The
-            // kernel may reject it for direct I/O even when it is aligned.
-            // Retry only the unfinished part, once, on the same open file.
-            if (rc < 0 && errno == EFAULT && plan.direct &&
-                ::fcntl(fd, F_SETFL, 0) == 0) {
-                plan.direct = false;
-                continue;
-            }
             if (rc <= 0) {
                 return tl::unexpected(FileError(writing
                                                     ? ErrorCode::FILE_WRITE_FAIL
@@ -402,8 +384,7 @@ Bytes Read(const std::string& root, const Request& request, IoPlan& plan) {
         return tl::unexpected(path.error());
     }
     File file;
-    file.fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
-                                        (plan.direct ? O_DIRECT : 0));
+    file.fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (file.fd < 0) {
         return tl::unexpected(FileError(ErrorCode::FILE_OPEN_FAIL, errno));
     }
@@ -432,13 +413,6 @@ Bytes Read(const std::string& root, const Request& request, IoPlan& plan) {
                 plan.copies.resize(count);
             }
             plan.bytes = static_cast<size_t>(st.st_size);
-            if (plan.direct && !Aligned(plan.bytes)) {
-                if (::fcntl(file.fd, F_SETFL, 0) < 0) {
-                    return tl::unexpected(
-                        FileError(ErrorCode::FILE_READ_FAIL, errno));
-                }
-                plan.direct = false;
-            }
         }
     }
     if (auto io = Transfer(file.fd, plan, request.offsets, false); !io) {
@@ -454,8 +428,7 @@ Status Write(const std::string& root, const Request& request, IoPlan& plan) {
     }
     Publication publication(std::move(*path));
     File file;
-    if (auto open = publication.Create(file, plan.direct ? O_DIRECT : 0);
-        !open) {
+    if (auto open = publication.Create(file); !open) {
         return open;
     }
     if (auto write = Transfer(file.fd, plan, {}, true); !write) {
@@ -475,7 +448,7 @@ class RangeWrite final : public RemoteSharedKVWrite {
 
     Status Start() {
         File file;
-        auto result = publication_.Create(file, 0);
+        auto result = publication_.Create(file);
         return result ? file.Close() : result;
     }
 
@@ -500,9 +473,8 @@ class RangeWrite final : public RemoteSharedKVWrite {
 
     Status WritePrepared(const Request& request, IoPlan& plan) {
         File file;
-        file.fd = ::open(
-            publication_.pending.c_str(),
-            O_WRONLY | O_CLOEXEC | O_NOFOLLOW | (plan.direct ? O_DIRECT : 0));
+        file.fd = ::open(publication_.pending.c_str(),
+                         O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         if (file.fd < 0) {
             return tl::unexpected(FileError(ErrorCode::FILE_OPEN_FAIL, errno));
         }
