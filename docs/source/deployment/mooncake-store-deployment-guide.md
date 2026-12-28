@@ -1105,10 +1105,13 @@ after reads and from device to host before writes. Each direction allows
 up to 64 in-flight staging buffers with a 256 MiB payload budget. A single
 larger key runs alone in that direction. Buffers up to 4 MiB can be cached
 for reuse.
-File I/O uses `O_DIRECT` for 4 KiB aligned addresses, lengths and offsets,
-and buffered I/O otherwise. If the kernel rejects a pinned mapping with
-`EFAULT`, the client retries the remaining I/O in buffered mode on the same
-file descriptor. Transfers to and from device memory use host staging.
+
+Whole-object and range transfers to and from Ascend device memory use
+`aclrtMallocHost` staging buffers and buffered file I/O, even for aligned
+requests. Other transfers use `O_DIRECT` for 4 KiB aligned addresses,
+lengths and offsets, and buffered I/O otherwise. If the kernel rejects a
+direct I/O mapping with `EFAULT`, the client retries the remaining I/O in
+buffered mode on the same file descriptor.
 Use distinct destination ranges for parallel reads. Key-based removal
 covers both tiers. Prefix, regex and global removal are unsupported.
 

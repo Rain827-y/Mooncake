@@ -236,38 +236,43 @@ struct Publication {
 
 bool Aligned(size_t value) { return value % kAlignment == 0; }
 
-// Ascend's aclrtMallocHost mappings can fail O_DIRECT with EFAULT on Linux.
-// Use regular page-aligned host memory there and pinned buffers elsewhere.
 struct Staging {
     PinnedHostBuffer pinned;
-    std::unique_ptr<char[]> host;
+    void* data = nullptr;
     size_t capacity = 0;
     const device::AcceleratorDevice* owner = nullptr;
     int32_t device_id = -1;
+    bool supports_direct = false;
 
     void* Allocate(const device::AcceleratorDevice* accelerator, int32_t id,
                    size_t bytes) {
-        const auto needed = bytes + kAlignment;
-        if (owner != accelerator || device_id != id || capacity < needed) {
-            *this = {};
-            if (accelerator->Vendor() == device::AcceleratorVendor::kAscend) {
-                host = std::make_unique_for_overwrite<char[]>(needed);
-            } else {
-                if (accelerator->CurrentDeviceId() != id) {
-                    accelerator->SetContext(id);
-                }
-                pinned = accelerator->AllocatePinnedHost(needed);
-                if (!pinned.addr) {
-                    return nullptr;
-                }
-            }
-            capacity = needed;
-            owner = accelerator;
-            device_id = id;
+        if (owner == accelerator && device_id == id && capacity >= bytes) {
+            return data;
         }
-        void* ptr = host ? host.get() : pinned.addr;
-        auto space = capacity;
-        return std::align(kAlignment, bytes, ptr, space);
+
+        *this = {};
+        if (accelerator->CurrentDeviceId() != id) {
+            accelerator->SetContext(id);
+        }
+        // Linux can reject aclrtMallocHost mappings with EFAULT even when
+        // aligned. Use the original pinned address and buffered I/O on Ascend.
+        supports_direct =
+            accelerator->Vendor() != device::AcceleratorVendor::kAscend;
+        auto space = bytes + (supports_direct ? kAlignment : 0);
+        pinned = accelerator->AllocatePinnedHost(space);
+        if (!pinned.addr) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Failed to allocate pinned staging buffer, device=" << id
+                << ", bytes=" << space << ".";
+            return nullptr;
+        }
+        void* base = pinned.addr;
+        data =
+            supports_direct ? std::align(kAlignment, bytes, base, space) : base;
+        capacity = bytes;
+        owner = accelerator;
+        device_id = id;
+        return data;
     }
 };
 
@@ -309,7 +314,7 @@ class StagingPool {
 
    private:
     void Release(Staging* slot, size_t charge) {
-        if (slot->capacity > kMaxCachedBytes + kAlignment) {
+        if (slot->capacity > kMaxCachedBytes) {
             *slot = {};
         }
         bool wake_all;
@@ -408,6 +413,7 @@ Status IoPlan::Prepare(const Request& request, bool writing, size_t limit,
         if (!host) {
             return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
+        direct &= staging->supports_direct;
         copies.reserve(slices.size());
     }
     iovs.reserve(slices.size());
