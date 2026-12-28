@@ -80,10 +80,13 @@ class RemoteSharedKVReads {
     void Submit(RemoteSharedKVBackend* backend);
     template <typename Callback>
     void Complete(Callback callback) {
-        if (!pending_.valid()) return;
+        if (!pending_.valid()) {
+            return;
+        }
         const auto results = pending_.get();
-        for (size_t i = 0; i < indices_.size(); ++i)
+        for (size_t i = 0; i < indices_.size(); ++i) {
             callback(indices_[i], results[i]);
+        }
     }
 
    private:
