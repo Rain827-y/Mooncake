@@ -1361,27 +1361,31 @@ tl::expected<void, ErrorCode> Client::InitRemoteSharedKVBackend() {
         return {};
     }
 
+    if (name != "file_per_key") {
+        LOG(ERROR) << "Unsupported MC_STORE_KV_BACKEND=" << name << ".";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const auto root = Environ::ReadOr(
         DistributedStorageEnvironmentVariables::MOONCAKE_DFS_ROOT_DIR,
         std::string{});
     std::error_code ec;
-    if (name != "file_per_key" || !std::filesystem::path(root).is_absolute() ||
+    if (!std::filesystem::path(root).is_absolute() ||
         !std::filesystem::is_directory(root, ec)) {
-        LOG(ERROR)
-            << "Expected MC_STORE_KV_BACKEND=file_per_key and an existing "
-               "absolute MOONCAKE_DFS_ROOT_DIR, backend="
-            << name << ", error=" << ec.message() << ".";
+        LOG(ERROR) << "MOONCAKE_DFS_ROOT_DIR must be an existing absolute "
+                      "directory for backend="
+                   << name << (ec ? ", error=" + ec.message() : "") << ".";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (tenant_id() != TenantId::kDefaultValue || shared_kv_backend_) {
-        LOG(ERROR) << "File per key requires the default tenant and no shared "
-                      "NVMe KV.";
+        LOG(ERROR) << "Remote shared KV requires the default tenant and no "
+                      "shared NVMe KV.";
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     try {
         remote_shared_kv_backend_ = std::make_unique<FilePerKeyBackend>(root);
     } catch (const std::system_error& error) {
-        LOG(ERROR) << "Cannot start file workers: " << error.what() << ".";
+        LOG(ERROR) << "Cannot start remote shared KV workers: " << error.what()
+                   << ".";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return {};
@@ -4378,7 +4382,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         if (write_remote_shared_kv) {
             op.SetTerminalError(ErrorCode::NOT_SUPPORTED,
                                 PutOperationState::TRANSFER_FAILED,
-                                "File per key requires a memory reservation");
+                                "Remote shared KV writes do not support "
+                                "LOCAL_DISK replicas.");
             continue;
         }
         cold_indices.push_back(i);
@@ -4465,7 +4470,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     const bool write_remote_shared_kv =
         remote_shared_kv_backend_ && config.dfs_replica_num != 0;
     if (write_remote_shared_kv && !config.replica_num) {
-        // File-only Put already replaces the target by atomic rename.
+        // Backend-only writes use BatchPut for both insert and replacement.
         return BatchPut(keys, batched_slices, config, stager, group_by_target);
     }
     if (keys.size() != batched_slices.size() ||

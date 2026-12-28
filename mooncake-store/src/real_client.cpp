@@ -2107,7 +2107,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             local_buffer_region_.reset();
         }
         if (client_->remote_shared_kv_backend_) {
-            // Release unpublished files outside the session lock.
+            // Release pending remote writes outside the session lock.
             decltype(put_sessions_) abandoned;
             std::lock_guard lock(session_mutex_);
             remote_get_sizes_.clear();
@@ -8145,14 +8145,14 @@ RealClient::prepare_session_range_read_requests(
         }
 
         auto session = get_sessions_.find(keys[request_index]);
-        const bool from_file = session == get_sessions_.end();
+        const bool from_remote_kv = session == get_sessions_.end();
         uint64_t replica_size;
-        if (from_file) {
-            const auto file = remote_get_sizes_.find(keys[request_index]);
-            if (file == remote_get_sizes_.end()) {
+        if (from_remote_kv) {
+            const auto size_it = remote_get_sizes_.find(keys[request_index]);
+            if (size_it == remote_get_sizes_.end()) {
                 continue;
             }
-            replica_size = file->second;
+            replica_size = size_it->second;
         } else {
             if (session->second.IsLeaseExpired(validation_time)) {
                 get_sessions_.erase(session);
@@ -8204,7 +8204,7 @@ RealClient::prepare_session_range_read_requests(
             continue;
         }
 
-        if (from_file) {
+        if (from_remote_kv) {
             std::vector<Slice> slices;
             slices.reserve(buffers.size());
             for (size_t j = 0; j < buffers.size(); ++j) {
