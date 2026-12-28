@@ -1065,15 +1065,42 @@ client-owned `LOCAL_DISK` SSD offload and descriptor-based `DFS` replicas. Do
 not combine `--root_fs_dir` with `--enable_offload=true`; configure real-client
 SSD offload with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` instead.
 
-### Client-side key-value mocks
+### Client-managed shared files
 
-For development only, set `MC_STORE_KV_BACKEND` on the client to
-`mock_file_per_key` or `mock_bucket`. Unset or empty disables the mocks.
-Use the default tenant and leave descriptor-based DFS disabled.
-For ordinary `BatchPut` with `replica_num=1` and `dfs_replica_num=1`, the
-master manages only DRAM. Both mocks acknowledge writes **without storing
-data**. After a master miss, `BatchGet`, `IsExist`, and `BatchIsExist` also
-miss in the mock. There is no remote copy to read after DRAM eviction.
+Set the following on every participating C++ Store client. Use the same
+existing, absolute directory on the mounted shared filesystem.
+
+```bash
+export MC_STORE_KV_BACKEND=file_per_key
+export MOONCAKE_DFS_ROOT_DIR=/mnt/shared/mooncake
+```
+
+Leave `MC_STORE_KV_BACKEND` unset or empty to disable this backend. Use the
+default tenant and a dedicated directory for immutable keys. Leave descriptor
+DFS, shared NVMe KV and local disk offload disabled. The master tracks DRAM
+only. Clients still need a reachable master for lookup. Only a confirmed
+miss falls back to the file. Storage controls file retention and eviction.
+
+| `replica_num` | `dfs_replica_num` | Put destination |
+|---:|---:|---|
+| 1 | 0 | DRAM |
+| 1 | 1 | DRAM and shared file |
+| 0 | 1 | Shared file only |
+
+Ordinary puts and range sessions use one file per physical key. The relative
+path is `ab/cde/<digest>` for a lowercase SHA-256 hex digest starting with
+`abcde`. A same-directory rename publishes a completed file. Range writers
+must cover the entire object before ending the session. Revoke abandoned
+sessions. Concurrent writes must supply identical bytes for the same key.
+There is no cross-tier transaction or durability guarantee.
+
+Each client has 32 read workers, 32 write workers and 16 lookup workers.
+File I/O uses `O_DIRECT` for 4 KiB aligned addresses, lengths and offsets,
+and buffered I/O otherwise. If the kernel rejects a pinned mapping with
+`EFAULT`, the client retries the remaining I/O in buffered mode on the same
+file descriptor. Transfers to and from device memory use host staging.
+Use distinct destination ranges for parallel reads. Key-based removal
+covers both tiers. Upserts, prefix, regex and global removal are unsupported.
 
 (dfs-storage)=
 (store-descriptor-dfs)=

@@ -43,6 +43,9 @@
 
 namespace mooncake {
 
+class RemoteSharedKVWrite;
+class RemoteSharedKVReads;
+
 class RealClient;
 
 namespace test {
@@ -1407,10 +1410,14 @@ class RealClient : public PyClient {
         bool writable{true};
         size_t inflight_transfers{0};
         std::optional<ColdWriteRequest> cold_request;
+        std::shared_ptr<RemoteSharedKVWrite> remote_write{};
+        bool remote_failed{false};
     };
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
+    // Only active sessions, protected by session_mutex_. No Master lease.
+    std::unordered_map<std::string, size_t> remote_get_sizes_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
     // A start, end or revoke owns its keys until its RPCs return and the
     // corresponding local session changes are applied.
@@ -1437,6 +1444,9 @@ class RealClient : public PyClient {
     void revoke_put_session_disks(
         const std::vector<std::string> &keys,
         std::vector<tl::expected<void, ErrorCode>> &results);
+    void finish_remote_writes(
+        const std::vector<std::string> &keys,
+        std::vector<tl::expected<void, ErrorCode>> &results, bool publish);
     void revoke_put_sessions(
         const std::vector<std::string> &keys,
         std::vector<tl::expected<void, ErrorCode>> &results);
@@ -1621,7 +1631,7 @@ class RealClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         const std::vector<std::vector<size_t>> &all_src_offsets,
-        std::vector<int> &results);
+        std::vector<int> &results, RemoteSharedKVReads &remote);
 
     SessionRangeReadPlan classify_session_range_read_requests(
         std::vector<SessionRangeReadRequest> requests,

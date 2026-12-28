@@ -1272,14 +1272,9 @@ class Client {
         const std::vector<Replica::Descriptor>& replica_list,
         Replica::Descriptor& replica) const;
 
-    // RealClient also filters query misses before the descriptor-based read.
-    using RemoteSharedKVReadResult = tl::expected<int64_t, ErrorCode>;
-    void ReadRemoteSharedKVMisses(
+    void ResolveRemoteMisses(
         const std::vector<ObjectKey>& keys,
-        const std::vector<tl::expected<QueryResult, ErrorCode>>& queries,
-        const std::function<std::vector<Slice>(size_t)>& destination,
-        const std::function<void(size_t, const RemoteSharedKVReadResult&)>&
-            complete);
+        std::vector<tl::expected<bool, ErrorCode>>& results);
 
     /**
      * @brief Batch put helper methods for structured approach
