@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
-#include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -20,6 +19,7 @@
 #include <openssl/sha.h>
 
 #include "device/accelerator_registry.h"
+#include "storage/remote_shared_kv/staging_buffer_pool.h"
 
 namespace mooncake {
 namespace {
@@ -28,7 +28,6 @@ using Backend = RemoteSharedKVBackend;
 using Status = Backend::Status;
 using Bytes = Backend::Bytes;
 using Request = RemoteSharedKVRequest;
-constexpr size_t kAlignment = 4096;
 constexpr size_t kWriteThreads = 32;
 constexpr size_t kReadThreads = 32;
 constexpr size_t kQueryThreads = 16;
@@ -234,120 +233,14 @@ struct Publication {
     }
 };
 
-bool Aligned(size_t value) { return value % kAlignment == 0; }
-
-struct Staging {
-    PinnedHostBuffer pinned;
-    void* data = nullptr;
-    size_t capacity = 0;
-    const device::AcceleratorDevice* owner = nullptr;
-    int32_t device_id = -1;
-    bool supports_direct = false;
-
-    void* Allocate(const device::AcceleratorDevice* accelerator, int32_t id,
-                   size_t bytes) {
-        if (owner == accelerator && device_id == id && capacity >= bytes) {
-            return data;
-        }
-
-        *this = {};
-        if (accelerator->CurrentDeviceId() != id) {
-            accelerator->SetContext(id);
-        }
-        // Linux can reject aclrtMallocHost mappings with EFAULT even when
-        // aligned. Use the original pinned address and buffered I/O on Ascend.
-        supports_direct =
-            accelerator->Vendor() != device::AcceleratorVendor::kAscend;
-        auto space = bytes + (supports_direct ? kAlignment : 0);
-        pinned = accelerator->AllocatePinnedHost(space);
-        if (!pinned.addr) {
-            LOG_EVERY_N(ERROR, 100)
-                << "Failed to allocate pinned staging buffer, device=" << id
-                << ", bytes=" << space << ".";
-            return nullptr;
-        }
-        void* base = pinned.addr;
-        data =
-            supports_direct ? std::align(kAlignment, bytes, base, space) : base;
-        capacity = bytes;
-        owner = accelerator;
-        device_id = id;
-        return data;
-    }
-};
-
-// Only the producer waits for space. The consumer already owns its buffer
-// and can always drain the queue, including during backend shutdown.
-class StagingPool {
-   public:
-    StagingPool() {
-        available_.reserve(buffers_.size());
-        for (auto& buffer : buffers_) {
-            available_.push_back(&buffer);
-        }
-    }
-
-    std::shared_ptr<Staging> Acquire(size_t bytes) {
-        // Charge at least one cache slot, and admit an oversized key alone.
-        const auto charge = std::clamp(bytes, kMaxCachedBytes, kBudget);
-        Staging* buffer;
-        {
-            std::unique_lock lock(mutex_);
-            // Stop admitting small keys while a large key needs headroom.
-            if (charge > kMaxCachedBytes) {
-                ++large_waiters_;
-                ready_.wait(lock,
-                            [&] { return charge <= kBudget - reserved_; });
-                --large_waiters_;
-            } else {
-                ready_.wait(lock, [&] {
-                    return !large_waiters_ && charge <= kBudget - reserved_;
-                });
-            }
-            reserved_ += charge;
-            buffer = available_.back();
-            available_.pop_back();
-        }
-        return {buffer,
-                [this, charge](Staging* slot) { Release(slot, charge); }};
-    }
-
-   private:
-    void Release(Staging* slot, size_t charge) {
-        if (slot->capacity > kMaxCachedBytes) {
-            *slot = {};
-        }
-        bool wake_all;
-        {
-            std::lock_guard lock(mutex_);
-            available_.push_back(slot);
-            reserved_ -= charge;
-            wake_all = large_waiters_ || charge > kMaxCachedBytes;
-        }
-        // One returned small slot can satisfy only one ordinary waiter.
-        if (wake_all) {
-            ready_.notify_all();
-        } else {
-            ready_.notify_one();
-        }
-    }
-
-    static constexpr size_t kMaxCachedBytes = 4 * 1024 * 1024;
-    static constexpr size_t kSlots = 64;
-    static constexpr size_t kBudget = kSlots * kMaxCachedBytes;
-    std::array<Staging, kSlots> buffers_;
-    // Protects the free list and in-flight budget, never allocation or I/O.
-    std::mutex mutex_;
-    std::condition_variable ready_;
-    std::vector<Staging*> available_;
-    size_t reserved_ = 0;
-    size_t large_waiters_ = 0;
-};
+bool Aligned(size_t value) {
+    return value % StagingBufferPool::kDirectIOAlignment == 0;
+}
 
 struct IoPlan {
     std::vector<iovec> iovs;
     std::vector<device::CopyRange> copies;
-    std::shared_ptr<Staging> staging;
+    std::shared_ptr<void> staging;
     size_t bytes = 0;
     bool direct = true;
     const device::AcceleratorDevice* accelerator = nullptr;
@@ -357,7 +250,7 @@ struct IoPlan {
                    const device::RuntimeAccelerator& runtime);
     Status Prepare(const Request& request, bool writing, size_t limit,
                    const device::RuntimeAccelerator& runtime,
-                   StagingPool* pool);
+                   StagingBufferPool& pool);
     Status Copy(bool writing) const;
 };
 
@@ -400,20 +293,21 @@ Status IoPlan::Inspect(const Request& request, bool writing, size_t limit,
 
 Status IoPlan::Prepare(const Request& request, bool writing, size_t limit,
                        const device::RuntimeAccelerator& runtime,
-                       StagingPool* pool) {
+                       StagingBufferPool& pool) {
     if (auto status = Inspect(request, writing, limit, runtime); !status) {
         return status;
     }
     const auto& slices = request.slices;
     char* host = nullptr;
     if (accelerator) {
-        staging = pool ? pool->Acquire(bytes) : std::make_shared<Staging>();
-        host = static_cast<char*>(
-            staging->Allocate(accelerator, device_id, bytes));
+        // Ascend pinned mappings can reject direct I/O even when aligned.
+        direct = direct &&
+                 accelerator->Vendor() != device::AcceleratorVendor::kAscend;
+        staging = pool.Acquire(*accelerator, device_id, bytes);
+        host = static_cast<char*>(staging.get());
         if (!host) {
             return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
-        direct &= staging->supports_direct;
         copies.reserve(slices.size());
     }
     iovs.reserve(slices.size());
@@ -575,8 +469,9 @@ Status Write(const std::string& root, const Request& request, IoPlan& plan) {
 
 class RangeWrite final : public RemoteSharedKVWrite {
    public:
-    RangeWrite(std::string path, size_t size)
-        : publication_(std::move(path)), size_(size) {}
+    RangeWrite(std::string path, size_t size,
+               std::shared_ptr<StagingBufferPool> pool)
+        : publication_(std::move(path)), size_(size), pool_(std::move(pool)) {}
 
     Status Start() {
         File file;
@@ -593,7 +488,7 @@ class RangeWrite final : public RemoteSharedKVWrite {
         IoPlan plan;
         const auto runtime =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
-        if (auto status = plan.Prepare(request, true, size_, runtime, nullptr);
+        if (auto status = plan.Prepare(request, true, size_, runtime, *pool_);
             !status) {
             return status;
         }
@@ -653,13 +548,14 @@ class RangeWrite final : public RemoteSharedKVWrite {
    private:
     Publication publication_;
     const size_t size_;
+    const std::shared_ptr<StagingBufferPool> pool_;
     std::mutex mutex_;
     std::vector<std::pair<size_t, size_t>> ranges_;
 };
 
 Status PrepareWrite(const Request& request, const RangeWrite* writer,
                     const device::RuntimeAccelerator& runtime,
-                    StagingPool& pool, IoPlan& plan) {
+                    StagingBufferPool& pool, IoPlan& plan) {
     if (request.write && !writer) {
         // A different handle implementation owns its own Write path.
         return {};
@@ -669,7 +565,7 @@ Status PrepareWrite(const Request& request, const RangeWrite* writer,
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     const size_t limit = writer ? writer->Size() : kMaxFileBytes;
-    if (auto status = plan.Prepare(request, true, limit, runtime, &pool);
+    if (auto status = plan.Prepare(request, true, limit, runtime, pool);
         !status) {
         return status;
     }
@@ -693,8 +589,10 @@ bool NeedsDeviceCopy(Backend::Requests requests,
 }  // namespace
 
 struct FilePerKeyBackend::StagingPools {
-    StagingPool read;
-    StagingPool write;
+    StagingBufferPool read;
+    // A range handle can outlive the backend that opened it.
+    std::shared_ptr<StagingBufferPool> write =
+        std::make_shared<StagingBufferPool>();
 };
 
 RemoteSharedKVReads::~RemoteSharedKVReads() {
@@ -755,7 +653,7 @@ auto FilePerKeyBackend::BatchPutAsync(Requests requests)
             auto* writer = dynamic_cast<RangeWrite*>(request.write);
             IoPlan plan;
             const auto status =
-                PrepareWrite(request, writer, runtime, staging_->write, plan);
+                PrepareWrite(request, writer, runtime, *staging_->write, plan);
             if (!status) {
                 batch->Complete(i, status);
                 return;
@@ -786,7 +684,7 @@ auto FilePerKeyBackend::BatchGetAsync(Requests requests)
             const auto& request = requests[i];
             IoPlan plan;
             const auto status = plan.Prepare(request, false, kMaxFileBytes,
-                                             runtime, &staging_->read);
+                                             runtime, staging_->read);
             if (!status) {
                 batch->Complete(i, tl::unexpected(status.error()));
                 return;
@@ -847,8 +745,8 @@ auto FilePerKeyBackend::BatchStart(Keys keys, std::span<const size_t> sizes)
                    if (!path) {
                        return tl::unexpected(path.error());
                    }
-                   auto writer =
-                       std::make_shared<RangeWrite>(std::move(*path), sizes[i]);
+                   auto writer = std::make_shared<RangeWrite>(
+                       std::move(*path), sizes[i], staging_->write);
                    if (auto status = writer->Start(); !status) {
                        return tl::unexpected(status.error());
                    }
