@@ -897,6 +897,7 @@ High Availability <high-availability>
 SSD Offload <ssd-offload>
 ssd-prefetch
 DFS Bucket Allocator <immutable-dfs-bucket-allocator>
+File-Per-Key Backend <file-per-key-backend>
 Free-Ratio-First Allocation <ssd-free-ratio-first-allocation>
 Local NVMe KV Backend <nvme-kv-backend>
 Shared NVMe KV Backend <shared-nvme-kv-backend>
