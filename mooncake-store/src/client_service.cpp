@@ -2773,8 +2773,10 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
-    if (remote_shared_kv_backend_)
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (remote_shared_kv_backend_ && config.dfs_replica_num) {
+        std::vector<std::vector<Slice>> buffers{slices};
+        return BatchUpsert({key}, buffers, config).front();
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -3833,8 +3835,7 @@ void Client::SubmitRemoteSharedKVWrites(std::vector<PutOperation>& ops) {
         LOG(ERROR) << "Remote shared KV BatchPut expected " << requests.size()
                    << " results, got " << results.size() << ".";
     }
-    // Leave successes pending for BatchPutEnd. Retain the DRAM reservation
-    // on failure so FinalizeBatchPut can revoke it.
+    // The Put or Upsert finalizer commits or revokes the DRAM reservation.
     for (size_t i = 0; i < indices.size(); ++i) {
         if (valid && (results[i] ||
                       results[i].error() == ErrorCode::OBJECT_ALREADY_EXISTS)) {
@@ -4450,17 +4451,28 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
-    if (!config.ValidSessionIds(keys.size()) ||
+    const bool write_remote_shared_kv =
+        remote_shared_kv_backend_ && config.dfs_replica_num != 0;
+    if (write_remote_shared_kv && !config.replica_num) {
+        // File-only Put already replaces the target by atomic rename.
+        return BatchPut(keys, batched_slices, config, stager, group_by_target);
+    }
+    if (keys.size() != batched_slices.size() ||
+        !config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (remote_shared_kv_backend_ || config.shared_nvme_kv_replica_num > 0) {
+    if (config.shared_nvme_kv_replica_num > 0 ||
+        (write_remote_shared_kv &&
+         (config.dfs_replica_num != 1 || config.replica_num != 1 ||
+          config.nof_replica_num))) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (write_remote_shared_kv) client_cfg.dfs_replica_num = 0;
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -4478,8 +4490,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
-    SubmitDfsWrites(ops);
+    if (write_remote_shared_kv) {
+        SubmitRemoteSharedKVWrites(ops);
+    } else {
+        WaitForTransfers(ops);
+        SubmitDfsWrites(ops);
+    }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();

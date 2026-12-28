@@ -1076,12 +1076,12 @@ export MOONCAKE_DFS_ROOT_DIR=/mnt/shared/mooncake
 ```
 
 Leave `MC_STORE_KV_BACKEND` unset or empty to disable this backend. Use the
-default tenant and a dedicated directory for immutable keys. Leave descriptor
+default tenant and a dedicated directory. Leave descriptor
 DFS, shared NVMe KV and local disk offload disabled. The master tracks DRAM
 only. Clients still need a reachable master for lookup. Only a confirmed
 miss falls back to the file. Storage controls file retention and eviction.
 
-| `replica_num` | `dfs_replica_num` | Put destination |
+| `replica_num` | `dfs_replica_num` | Put / Upsert destination |
 |---:|---:|---|
 | 1 | 0 | DRAM |
 | 1 | 1 | DRAM and shared file |
@@ -1092,7 +1092,12 @@ path is `ab/cde/<digest>` for a lowercase SHA-256 hex digest starting with
 `abcde`. A same-directory rename publishes a completed file. Range writers
 must cover the entire object before ending the session. Revoke abandoned
 sessions. Concurrent writes must supply identical bytes for the same key.
-There is no cross-tier transaction or durability guarantee.
+
+`Upsert` and `BatchUpsert` insert or replace whole objects. Keep the same
+replica configuration for each key. Finish active range reads before
+replacing a key because each range read reopens the file. Rename is atomic
+per file. A failed dual write can leave different versions in DRAM and the
+file. There is no cross-tier transaction or durability guarantee.
 
 Each client has 32 read workers, 32 write workers and 16 lookup workers.
 File I/O uses `O_DIRECT` for 4 KiB aligned addresses, lengths and offsets,
@@ -1100,7 +1105,7 @@ and buffered I/O otherwise. If the kernel rejects a pinned mapping with
 `EFAULT`, the client retries the remaining I/O in buffered mode on the same
 file descriptor. Transfers to and from device memory use host staging.
 Use distinct destination ranges for parallel reads. Key-based removal
-covers both tiers. Upserts, prefix, regex and global removal are unsupported.
+covers both tiers. Prefix, regex and global removal are unsupported.
 
 (dfs-storage)=
 (store-descriptor-dfs)=
