@@ -1099,7 +1099,12 @@ replacing a key because each range read reopens the file. Rename is atomic
 per file. A failed dual write can leave different versions in DRAM and the
 file. There is no cross-tier transaction or durability guarantee.
 
-Each client has 32 read workers, 32 write workers and 16 lookup workers.
+Each client has 32 file read workers, 32 file write workers and 16 lookup
+workers. Separate pools of 8 workers each copy data from host to device
+after reads and from device to host before writes. Each direction allows
+up to 64 in-flight staging buffers with a 256 MiB payload budget. A single
+larger key runs alone in that direction. Buffers up to 4 MiB can be cached
+for reuse.
 File I/O uses `O_DIRECT` for 4 KiB aligned addresses, lengths and offsets,
 and buffered I/O otherwise. If the kernel rejects a pinned mapping with
 `EFAULT`, the client retries the remaining I/O in buffered mode on the same

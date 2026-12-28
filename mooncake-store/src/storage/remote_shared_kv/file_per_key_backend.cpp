@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -31,19 +32,43 @@ constexpr size_t kAlignment = 4096;
 constexpr size_t kWriteThreads = 32;
 constexpr size_t kReadThreads = 32;
 constexpr size_t kQueryThreads = 16;
+constexpr size_t kH2DThreads = 8;
+constexpr size_t kD2HThreads = 8;
+constexpr size_t kMaxFileBytes = std::numeric_limits<int64_t>::max();
 
-// Queue at most one job per worker, even for thousands of small pages.
-// The last worker publishes the ordered result after all copies have landed.
+template <typename Result>
+struct Batch {
+    std::promise<std::vector<Result>> done;
+    std::vector<Result> results;
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> remaining{0};
+
+    // Each key finishes exactly once, in its last stage. Only the last
+    // completion can move the vector out from under the workers.
+    void Complete(size_t i, Result result) {
+        results[i] = std::move(result);
+        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            done.set_value(std::move(results));
+        }
+    }
+
+    template <typename Function>
+    void Run(size_t i, Function run) {
+        try {
+            run();
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "File task " << i << " failed: " << e.what() << ".";
+            Complete(i, tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+    }
+};
+
+// Only producers drain a batch. Consumers receive one ready key at a time.
 template <typename Result, typename Function>
-std::future<std::vector<Result>> Dispatch(ThreadPool& pool, size_t count,
-                                          Function run) {
-    struct Batch {
-        std::promise<std::vector<Result>> done;
-        std::vector<Result> results;
-        std::atomic<size_t> next{0};
-        std::atomic<size_t> workers{0};
-    };
-    auto batch = std::make_shared<Batch>();
+std::future<std::vector<Result>> DispatchAsync(ThreadPool& pool, size_t count,
+                                               Function run) {
+    auto batch = std::make_shared<Batch<Result>>();
     auto future = batch->done.get_future();
     batch->results.resize(count);
     const auto workers = std::min(pool.size(), count);
@@ -51,21 +76,12 @@ std::future<std::vector<Result>> Dispatch(ThreadPool& pool, size_t count,
         batch->done.set_value({});
         return future;
     }
-    batch->workers = workers;
+    batch->remaining = count;
     auto drain = [batch, count, run] {
         size_t i;
         while ((i = batch->next.fetch_add(1, std::memory_order_relaxed)) <
                count) {
-            try {
-                batch->results[i] = run(i);
-            } catch (const std::exception& e) {
-                LOG_EVERY_N(ERROR, 100)
-                    << "File task " << i << " failed: " << e.what() << ".";
-                batch->results[i] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
-            }
-        }
-        if (batch->workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            batch->done.set_value(std::move(batch->results));
+            batch->Run(i, [&] { run(i, batch); });
         }
     };
     for (size_t i = 0; i < workers; ++i) {
@@ -78,6 +94,22 @@ std::future<std::vector<Result>> Dispatch(ThreadPool& pool, size_t count,
         }
     }
     return future;
+}
+
+template <typename Result, typename Function>
+std::future<std::vector<Result>> Dispatch(ThreadPool& pool, size_t count,
+                                          Function run) {
+    return DispatchAsync<Result>(
+        pool, count,
+        [run](size_t i, const auto& batch) { batch->Complete(i, run(i)); });
+}
+
+template <typename Result, typename Function>
+void SubmitNext(ThreadPool& pool, const std::shared_ptr<Batch<Result>>& batch,
+                size_t i, Function run) {
+    pool.enqueue([batch, i, run = std::move(run)]() mutable {
+        batch->Run(i, [&] { batch->Complete(i, run()); });
+    });
 }
 
 tl::expected<std::string, ErrorCode> Path(const std::string& root,
@@ -204,22 +236,8 @@ struct Publication {
 
 bool Aligned(size_t value) { return value % kAlignment == 0; }
 
-struct IoPlan {
-    ~IoPlan();
-    std::vector<iovec> iovs;
-    std::vector<device::CopyRange> copies;
-    size_t bytes = 0;
-    bool direct = true;
-    const device::AcceleratorDevice* accelerator = nullptr;
-    int32_t device_id = -1;
-
-    Status Prepare(const Request& request, bool writing, size_t limit);
-    Status Copy(bool writing) const;
-};
-
-// Each I/O worker reuses its staging area across keys. Ascend's
-// aclrtMallocHost mappings can fail O_DIRECT with EFAULT on Linux. Use
-// regular page-aligned host memory there and pinned buffers elsewhere.
+// Ascend's aclrtMallocHost mappings can fail O_DIRECT with EFAULT on Linux.
+// Use regular page-aligned host memory there and pinned buffers elsewhere.
 struct Staging {
     PinnedHostBuffer pinned;
     std::unique_ptr<char[]> host;
@@ -227,50 +245,125 @@ struct Staging {
     const device::AcceleratorDevice* owner = nullptr;
     int32_t device_id = -1;
 
-    void* Acquire(const IoPlan& plan) {
-        if (plan.accelerator->CurrentDeviceId() != plan.device_id) {
-            plan.accelerator->SetContext(plan.device_id);
-        }
-        const auto needed = plan.bytes + kAlignment;
-        if (owner != plan.accelerator || device_id != plan.device_id ||
-            capacity < needed) {
+    void* Allocate(const device::AcceleratorDevice* accelerator, int32_t id,
+                   size_t bytes) {
+        const auto needed = bytes + kAlignment;
+        if (owner != accelerator || device_id != id || capacity < needed) {
             *this = {};
-            if (plan.accelerator->Vendor() ==
-                device::AcceleratorVendor::kAscend) {
+            if (accelerator->Vendor() == device::AcceleratorVendor::kAscend) {
                 host = std::make_unique_for_overwrite<char[]>(needed);
             } else {
-                pinned = plan.accelerator->AllocatePinnedHost(needed);
+                if (accelerator->CurrentDeviceId() != id) {
+                    accelerator->SetContext(id);
+                }
+                pinned = accelerator->AllocatePinnedHost(needed);
                 if (!pinned.addr) {
                     return nullptr;
                 }
             }
             capacity = needed;
-            owner = plan.accelerator;
-            device_id = plan.device_id;
+            owner = accelerator;
+            device_id = id;
         }
         void* ptr = host ? host.get() : pinned.addr;
         auto space = capacity;
-        return std::align(kAlignment, plan.bytes, ptr, space);
+        return std::align(kAlignment, bytes, ptr, space);
     }
 };
 
-thread_local Staging staging;
-
-IoPlan::~IoPlan() {
-    constexpr size_t kMaxCachedBytes = 4 * 1024 * 1024;
-    if (accelerator && staging.capacity > kMaxCachedBytes + kAlignment) {
-        staging = {};
+// Only the producer waits for space. The consumer already owns its buffer
+// and can always drain the queue, including during backend shutdown.
+class StagingPool {
+   public:
+    StagingPool() {
+        available_.reserve(buffers_.size());
+        for (auto& buffer : buffers_) {
+            available_.push_back(&buffer);
+        }
     }
-}
 
-Status IoPlan::Prepare(const Request& request, bool writing, size_t limit) {
+    std::shared_ptr<Staging> Acquire(size_t bytes) {
+        // Charge at least one cache slot, and admit an oversized key alone.
+        const auto charge = std::clamp(bytes, kMaxCachedBytes, kBudget);
+        Staging* buffer;
+        {
+            std::unique_lock lock(mutex_);
+            // Stop admitting small keys while a large key needs headroom.
+            if (charge > kMaxCachedBytes) {
+                ++large_waiters_;
+                ready_.wait(lock,
+                            [&] { return charge <= kBudget - reserved_; });
+                --large_waiters_;
+            } else {
+                ready_.wait(lock, [&] {
+                    return !large_waiters_ && charge <= kBudget - reserved_;
+                });
+            }
+            reserved_ += charge;
+            buffer = available_.back();
+            available_.pop_back();
+        }
+        return {buffer,
+                [this, charge](Staging* slot) { Release(slot, charge); }};
+    }
+
+   private:
+    void Release(Staging* slot, size_t charge) {
+        if (slot->capacity > kMaxCachedBytes + kAlignment) {
+            *slot = {};
+        }
+        bool wake_all;
+        {
+            std::lock_guard lock(mutex_);
+            available_.push_back(slot);
+            reserved_ -= charge;
+            wake_all = large_waiters_ || charge > kMaxCachedBytes;
+        }
+        // One returned small slot can satisfy only one ordinary waiter.
+        if (wake_all) {
+            ready_.notify_all();
+        } else {
+            ready_.notify_one();
+        }
+    }
+
+    static constexpr size_t kMaxCachedBytes = 4 * 1024 * 1024;
+    static constexpr size_t kSlots = 64;
+    static constexpr size_t kBudget = kSlots * kMaxCachedBytes;
+    std::array<Staging, kSlots> buffers_;
+    // Protects the free list and in-flight budget, never allocation or I/O.
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::vector<Staging*> available_;
+    size_t reserved_ = 0;
+    size_t large_waiters_ = 0;
+};
+
+struct IoPlan {
+    std::vector<iovec> iovs;
+    std::vector<device::CopyRange> copies;
+    std::shared_ptr<Staging> staging;
+    size_t bytes = 0;
+    bool direct = true;
+    const device::AcceleratorDevice* accelerator = nullptr;
+    int32_t device_id = -1;
+
+    Status Inspect(const Request& request, bool writing, size_t limit,
+                   const device::RuntimeAccelerator& runtime);
+    Status Prepare(const Request& request, bool writing, size_t limit,
+                   const device::RuntimeAccelerator& runtime,
+                   StagingPool* pool);
+    Status Copy(bool writing) const;
+};
+
+Status IoPlan::Inspect(const Request& request, bool writing, size_t limit,
+                       const device::RuntimeAccelerator& runtime) {
     const auto& slices = request.slices;
     const auto& offsets = request.offsets;
     if (slices.empty() ||
         (!offsets.empty() && offsets.size() != slices.size())) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
     for (size_t i = 0; i < slices.size(); ++i) {
         const auto& slice = slices[i];
         const auto offset = offsets.empty() ? bytes : offsets[i];
@@ -297,9 +390,21 @@ Status IoPlan::Prepare(const Request& request, bool writing, size_t limit) {
                   (dev || Aligned(reinterpret_cast<uintptr_t>(slice.ptr)));
         bytes += slice.size;
     }
+    return {};
+}
+
+Status IoPlan::Prepare(const Request& request, bool writing, size_t limit,
+                       const device::RuntimeAccelerator& runtime,
+                       StagingPool* pool) {
+    if (auto status = Inspect(request, writing, limit, runtime); !status) {
+        return status;
+    }
+    const auto& slices = request.slices;
     char* host = nullptr;
     if (accelerator) {
-        host = static_cast<char*>(staging.Acquire(*this));
+        staging = pool ? pool->Acquire(bytes) : std::make_shared<Staging>();
+        host = static_cast<char*>(
+            staging->Allocate(accelerator, device_id, bytes));
         if (!host) {
             return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
@@ -321,6 +426,9 @@ Status IoPlan::Prepare(const Request& request, bool writing, size_t limit) {
 Status IoPlan::Copy(bool writing) const {
     if (!accelerator) {
         return {};
+    }
+    if (accelerator->CurrentDeviceId() != device_id) {
+        accelerator->SetContext(device_id);
     }
     const auto direction = writing ? device::CopyDirection::kDeviceToHost
                                    : device::CopyDirection::kHostToDevice;
@@ -388,16 +496,10 @@ Status Transfer(int fd, IoPlan& plan, std::span<const size_t> offsets,
     return {};
 }
 
-Bytes Read(const std::string& root, const Request& request) {
+Bytes Read(const std::string& root, const Request& request, IoPlan& plan) {
     const auto path = Path(root, request.key);
     if (!path) {
         return tl::unexpected(path.error());
-    }
-    IoPlan plan;
-    auto status =
-        plan.Prepare(request, false, std::numeric_limits<int64_t>::max());
-    if (!status) {
-        return tl::unexpected(status.error());
     }
     File file;
     file.fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
@@ -439,36 +541,16 @@ Bytes Read(const std::string& root, const Request& request) {
             }
         }
     }
-    status = Transfer(file.fd, plan, request.offsets, false);
-    if (!status) {
-        return tl::unexpected(status.error());
-    }
-    status = plan.Copy(false);
-    if (!status) {
-        return tl::unexpected(status.error());
+    if (auto io = Transfer(file.fd, plan, request.offsets, false); !io) {
+        return tl::unexpected(io.error());
     }
     return static_cast<int64_t>(plan.bytes);
 }
 
-Status Write(const std::string& root, const Request& request) {
-    if (request.write) {
-        return request.write->Write(request);
-    }
-    if (!request.offsets.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
+Status Write(const std::string& root, const Request& request, IoPlan& plan) {
     auto path = Path(root, request.key);
     if (!path) {
         return tl::unexpected(path.error());
-    }
-    IoPlan plan;
-    auto status =
-        plan.Prepare(request, true, std::numeric_limits<int64_t>::max());
-    if (!status) {
-        return status;
-    }
-    if (auto copy = plan.Copy(true); !copy) {
-        return copy;
     }
     Publication publication(std::move(*path));
     File file;
@@ -496,18 +578,26 @@ class RangeWrite final : public RemoteSharedKVWrite {
         return result ? file.Close() : result;
     }
 
+    size_t Size() const { return size_; }
+
     Status Write(const Request& request) override {
         if (request.offsets.empty()) {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         IoPlan plan;
-        auto prepared = plan.Prepare(request, true, size_);
-        if (!prepared) {
-            return prepared;
+        const auto runtime =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        if (auto status = plan.Prepare(request, true, size_, runtime, nullptr);
+            !status) {
+            return status;
         }
         if (auto copy = plan.Copy(true); !copy) {
             return copy;
         }
+        return WritePrepared(request, plan);
+    }
+
+    Status WritePrepared(const Request& request, IoPlan& plan) {
         File file;
         file.fd = ::open(
             publication_.pending.c_str(),
@@ -561,7 +651,45 @@ class RangeWrite final : public RemoteSharedKVWrite {
     std::vector<std::pair<size_t, size_t>> ranges_;
 };
 
+Status PrepareWrite(const Request& request, const RangeWrite* writer,
+                    const device::RuntimeAccelerator& runtime,
+                    StagingPool& pool, IoPlan& plan) {
+    if (request.write && !writer) {
+        // A different handle implementation owns its own Write path.
+        return {};
+    }
+    const bool ranged = !request.offsets.empty();
+    if (ranged != (writer != nullptr)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const size_t limit = writer ? writer->Size() : kMaxFileBytes;
+    if (auto status = plan.Prepare(request, true, limit, runtime, &pool);
+        !status) {
+        return status;
+    }
+    return plan.Copy(true);
+}
+
+// A valid write has at least one slice and all slices use the same device.
+// Inspect still checks every slice before touching the source data.
+bool NeedsDeviceCopy(Backend::Requests requests,
+                     const device::RuntimeAccelerator& runtime) {
+    if (runtime.Devices().empty()) {
+        return false;
+    }
+    return std::any_of(
+        requests.begin(), requests.end(), [&](const Request& request) {
+            return !request.slices.empty() &&
+                   runtime.FindDeviceForPointer(request.slices.front().ptr);
+        });
+}
+
 }  // namespace
+
+struct FilePerKeyBackend::StagingPools {
+    StagingPool read;
+    StagingPool write;
+};
 
 RemoteSharedKVReads::~RemoteSharedKVReads() {
     if (pending_.valid()) {
@@ -585,9 +713,14 @@ void RemoteSharedKVReads::Submit(RemoteSharedKVBackend* backend) {
 
 FilePerKeyBackend::FilePerKeyBackend(std::string root)
     : root_(std::move(root)),
+      staging_(std::make_unique<StagingPools>()),
       write_pool_(kWriteThreads),
+      d2h_pool_(kD2HThreads),
+      h2d_pool_(kH2DThreads),
       read_pool_(kReadThreads),
       query_pool_(kQueryThreads) {}
+
+FilePerKeyBackend::~FilePerKeyBackend() = default;
 
 auto FilePerKeyBackend::BatchPut(Requests requests) -> std::vector<Status> {
     return BatchPutAsync(requests).get();
@@ -607,16 +740,65 @@ auto FilePerKeyBackend::BatchIsExist(Keys keys) -> std::vector<Exists> {
 
 auto FilePerKeyBackend::BatchPutAsync(Requests requests)
     -> std::future<std::vector<Status>> {
-    return Dispatch<Status>(
-        write_pool_, requests.size(),
-        [this, requests](size_t i) { return Write(root_, requests[i]); });
+    const auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    const bool staged = NeedsDeviceCopy(requests, runtime);
+    return DispatchAsync<Status>(
+        staged ? d2h_pool_ : write_pool_, requests.size(),
+        [this, requests, runtime, staged](size_t i, const auto& batch) {
+            const auto request = requests[i];
+            auto* writer = dynamic_cast<RangeWrite*>(request.write);
+            IoPlan plan;
+            const auto status =
+                PrepareWrite(request, writer, runtime, staging_->write, plan);
+            if (!status) {
+                batch->Complete(i, status);
+                return;
+            }
+
+            auto write = [this, request, writer,
+                          plan = std::move(plan)]() mutable {
+                if (writer) {
+                    return writer->WritePrepared(request, plan);
+                }
+                return request.write ? request.write->Write(request)
+                                     : Write(root_, request, plan);
+            };
+            if (staged) {
+                SubmitNext(write_pool_, batch, i, std::move(write));
+            } else {
+                batch->Complete(i, write());
+            }
+        });
 }
 
 auto FilePerKeyBackend::BatchGetAsync(Requests requests)
     -> std::future<std::vector<Bytes>> {
-    return Dispatch<Bytes>(
+    const auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    return DispatchAsync<Bytes>(
         read_pool_, requests.size(),
-        [this, requests](size_t i) { return Read(root_, requests[i]); });
+        [this, requests, runtime](size_t i, const auto& batch) {
+            const auto& request = requests[i];
+            IoPlan plan;
+            const auto status = plan.Prepare(request, false, kMaxFileBytes,
+                                             runtime, &staging_->read);
+            if (!status) {
+                batch->Complete(i, tl::unexpected(status.error()));
+                return;
+            }
+            const auto result = Read(root_, request, plan);
+            if (!result || !plan.accelerator) {
+                batch->Complete(i, result);
+                return;
+            }
+
+            SubmitNext(h2d_pool_, batch, i,
+                       [plan = std::move(plan)]() -> Bytes {
+                           if (auto copy = plan.Copy(false); !copy) {
+                               return tl::unexpected(copy.error());
+                           }
+                           return static_cast<int64_t>(plan.bytes);
+                       });
+        });
 }
 
 auto FilePerKeyBackend::BatchGetSizeAsync(Keys keys)

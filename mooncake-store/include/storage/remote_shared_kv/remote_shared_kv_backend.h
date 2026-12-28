@@ -99,6 +99,7 @@ class RemoteSharedKVReads {
 class FilePerKeyBackend final : public RemoteSharedKVBackend {
    public:
     explicit FilePerKeyBackend(std::string root);
+    ~FilePerKeyBackend() override;
     std::vector<Started> BatchStart(Keys keys,
                                     std::span<const size_t> sizes) override;
     std::vector<Status> BatchFinish(std::span<const WriteHandle> writes,
@@ -115,8 +116,13 @@ class FilePerKeyBackend final : public RemoteSharedKVBackend {
     std::future<std::vector<Exists>> BatchIsExistAsync(Keys keys) override;
 
    private:
+    struct StagingPools;
     const std::string root_;
+    std::unique_ptr<StagingPools> staging_;
+    // Reverse destruction drains each producer before its consumer.
     ThreadPool write_pool_;
+    ThreadPool d2h_pool_;
+    ThreadPool h2d_pool_;
     ThreadPool read_pool_;
     ThreadPool query_pool_;
 };
