@@ -43,7 +43,7 @@ flowchart TB
     KV --> F["FilePerKeyBackend"]
     F -->|"POSIX file operations"| FS[("Shared filesystem")]
     C -.->|"Descriptor-based DFS"| DFS["DistributedStorageBackend"]
-    DFS -.->|"Shard / Bucket"| FS
+    DFS -..->|"Shard / Bucket"| FS
     classDef active fill:#e7f2ff,stroke:#4278ae,color:#153958
     classDef existing fill:#f3f4f6,stroke:#9099a6,color:#414955
     class KV,F active
