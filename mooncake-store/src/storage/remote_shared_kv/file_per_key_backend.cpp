@@ -587,6 +587,39 @@ void RemoteSharedKVReads::Submit(RemoteSharedKVBackend* backend) {
     }
 }
 
+RemoteSharedKVWrites::~RemoteSharedKVWrites() {
+    if (pending_.valid()) {
+        pending_.wait();
+    }
+}
+
+void RemoteSharedKVWrites::Reserve(size_t count) {
+    indices_.reserve(count);
+    requests_.reserve(count);
+}
+
+void RemoteSharedKVWrites::Submit(RemoteSharedKVBackend* backend) {
+    if (!requests_.empty()) {
+        pending_ = backend->BatchPutAsync(requests_);
+    }
+}
+
+std::vector<RemoteSharedKVBackend::Status>
+RemoteSharedKVWrites::WaitForResults() {
+    if (!pending_.valid()) {
+        return {};
+    }
+    auto results = pending_.get();
+    if (results.size() != indices_.size()) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Remote shared KV BatchPut expected " << indices_.size()
+            << " results, got " << results.size() << ".";
+        results.assign(indices_.size(),
+                       tl::unexpected(ErrorCode::INTERNAL_ERROR));
+    }
+    return results;
+}
+
 FilePerKeyBackend::FilePerKeyBackend(std::string root)
     : root_(std::move(root)),
       staging_(std::make_unique<StagingPools>()),

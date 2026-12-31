@@ -96,6 +96,33 @@ class RemoteSharedKVReads {
     std::future<std::vector<RemoteSharedKVBackend::Bytes>> pending_;
 };
 
+// One batch owns its request descriptors. The caller keeps keys, slices and
+// source buffers alive until Complete or destruction.
+class RemoteSharedKVWrites {
+   public:
+    ~RemoteSharedKVWrites();
+    void Reserve(size_t count);
+    void Add(size_t index, std::string_view key,
+             std::span<const Slice> slices) {
+        indices_.push_back(index);
+        requests_.push_back({key, slices});
+    }
+    void Submit(RemoteSharedKVBackend* backend);
+    template <typename Callback>
+    void Complete(Callback callback) {
+        const auto results = WaitForResults();
+        for (size_t i = 0; i < results.size(); ++i) {
+            callback(indices_[i], results[i]);
+        }
+    }
+
+   private:
+    std::vector<RemoteSharedKVBackend::Status> WaitForResults();
+    std::vector<size_t> indices_;
+    std::vector<RemoteSharedKVRequest> requests_;
+    std::future<std::vector<RemoteSharedKVBackend::Status>> pending_;
+};
+
 class FilePerKeyBackend final : public RemoteSharedKVBackend {
    public:
     explicit FilePerKeyBackend(std::string root);

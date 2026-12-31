@@ -3826,40 +3826,30 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     }
 }
 
-void Client::SubmitRemoteSharedKVWrites(std::vector<PutOperation>& ops) {
-    std::vector<RemoteSharedKVRequest> requests;
-    std::vector<size_t> indices;
-    requests.reserve(ops.size());
-    indices.reserve(ops.size());
+void Client::SubmitRemoteSharedKVWrites(const std::vector<PutOperation>& ops,
+                                        RemoteSharedKVWrites& remote) {
+    remote.Reserve(ops.size());
     for (size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
-        if (op.IsResolved()) {
-            continue;
+        if (!op.IsResolved()) {
+            remote.Add(i, op.key, op.slices);
         }
-        requests.push_back({op.key, op.slices});
-        indices.push_back(i);
     }
-    // SubmitTransfers has started the memory transfers. Both paths only
-    // read op.slices, which stay alive through both completion points.
-    auto pending = remote_shared_kv_backend_->BatchPutAsync(requests);
-    WaitForTransfers(ops);
-    const auto results = pending.get();
-    const bool valid = results.size() == requests.size();
-    if (!valid) {
-        LOG(ERROR) << "Remote shared KV BatchPut expected " << requests.size()
-                   << " results, got " << results.size() << ".";
-    }
-    // The Put or Upsert finalizer commits or revokes the DRAM reservation.
-    for (size_t i = 0; i < indices.size(); ++i) {
-        if (valid && (results[i] ||
-                      results[i].error() == ErrorCode::OBJECT_ALREADY_EXISTS)) {
-            continue;
+    remote.Submit(remote_shared_kv_backend_.get());
+}
+
+// WaitForTransfers skips resolved operations, so apply remote failures only
+// after the DRAM transfers have drained.
+void Client::CompleteRemoteSharedKVWrites(std::vector<PutOperation>& ops,
+                                          RemoteSharedKVWrites& remote) {
+    remote.Complete([&ops](size_t i, const auto& result) {
+        if (result || result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+            return;
         }
-        ops[indices[i]].SetTerminalError(
-            valid ? results[i].error() : ErrorCode::INTERNAL_ERROR,
-            PutOperationState::TRANSFER_FAILED,
-            "Remote shared KV backend write failed");
-    }
+        ops[i].SetTerminalError(result.error(),
+                                PutOperationState::TRANSFER_FAILED,
+                                "Remote shared KV backend write failed");
+    });
 }
 
 void Client::SubmitSharedKvWrites(std::vector<PutOperation>& ops) {
@@ -4424,12 +4414,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     else
         cold_results = transfer_cold();
     auto t0 = std::chrono::steady_clock::now();
+    RemoteSharedKVWrites remote;
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     if (write_remote_shared_kv) {
-        SubmitRemoteSharedKVWrites(ops);
+        SubmitRemoteSharedKVWrites(ops, remote);
+    }
+
+    WaitForTransfers(ops);
+    if (write_remote_shared_kv) {
+        CompleteRemoteSharedKVWrites(ops, remote);
     } else {
-        WaitForTransfers(ops);
         SubmitSharedKvWrites(ops);
         SubmitDfsWrites(ops);
     }
@@ -4506,12 +4501,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     StartBatchUpsert(ops, client_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
     auto t0 = std::chrono::steady_clock::now();
+    RemoteSharedKVWrites remote;
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     if (write_remote_shared_kv) {
-        SubmitRemoteSharedKVWrites(ops);
+        SubmitRemoteSharedKVWrites(ops, remote);
+    }
+
+    WaitForTransfers(ops);
+    if (write_remote_shared_kv) {
+        CompleteRemoteSharedKVWrites(ops, remote);
     } else {
-        WaitForTransfers(ops);
         SubmitDfsWrites(ops);
     }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(

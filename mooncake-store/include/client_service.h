@@ -42,6 +42,7 @@ struct SharedKvIORequest;
 class PutOperation;
 class DistributedStorageBackend;
 class RemoteSharedKVBackend;
+class RemoteSharedKVWrites;
 class RealClient;
 
 std::optional<size_t> GetTransportRegistrationLimit(
@@ -1290,7 +1291,10 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
-    void SubmitRemoteSharedKVWrites(std::vector<PutOperation>& ops);
+    void SubmitRemoteSharedKVWrites(const std::vector<PutOperation>& ops,
+                                    RemoteSharedKVWrites& remote);
+    static void CompleteRemoteSharedKVWrites(std::vector<PutOperation>& ops,
+                                             RemoteSharedKVWrites& remote);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
