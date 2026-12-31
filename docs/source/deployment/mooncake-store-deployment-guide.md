@@ -1065,6 +1065,53 @@ client-owned `LOCAL_DISK` SSD offload and descriptor-based `DFS` replicas. Do
 not combine `--root_fs_dir` with `--enable_offload=true`; configure real-client
 SSD offload with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` instead.
 
+### Client-managed shared files
+
+Set the following on every participating C++ Store client. Use the same
+existing, absolute directory on the mounted shared filesystem.
+
+```bash
+export MC_STORE_KV_BACKEND=file_per_key
+export MOONCAKE_DFS_ROOT_DIR=/mnt/shared/mooncake
+```
+
+Leave `MC_STORE_KV_BACKEND` unset or empty to disable this backend. Use the
+default tenant and a dedicated directory. Leave descriptor
+DFS, shared NVMe KV and local disk offload disabled. The master tracks DRAM
+only. Clients still need a reachable master for lookup. Only a confirmed
+miss falls back to the file. Storage controls file retention and eviction.
+
+| `replica_num` | `dfs_replica_num` | Put / Upsert destination |
+|---:|---:|---|
+| 1 | 0 | DRAM |
+| 1 | 1 | DRAM and shared file |
+| 0 | 1 | Shared file only |
+
+Ordinary puts and range sessions use one file per physical key. The relative
+path is `ab/cde/<digest>` for a lowercase SHA-256 hex digest starting with
+`abcde`. A same-directory rename publishes a completed file. Range writers
+must cover the entire object before ending the session. Revoke abandoned
+sessions. Concurrent writes must supply identical bytes for the same key.
+
+`Upsert` and `BatchUpsert` insert or replace whole objects. Keep the same
+replica configuration for each key. Finish active range reads before
+replacing a key because each range read reopens the file. Rename is atomic
+per file. A failed dual write can leave different versions in DRAM and the
+file. There is no cross-tier transaction or durability guarantee.
+
+Each client has 32 file read workers, 32 file write workers and 16 lookup
+workers. Separate pools of 8 workers each copy data from host to device
+after reads and from device to host before writes.
+
+Whole-object and range reads and writes use buffered file I/O. Host
+buffers need no staging. Device transfers use separate pinned host memory
+pools for reads and writes. Each pool reserves up to 64 MiB for requests
+up to 1 MiB and 192 MiB for larger requests. A request over 192 MiB uses
+a dedicated allocation after other users of the large arena finish.
+
+Use distinct destination ranges for parallel reads. Key-based removal
+covers both tiers. Prefix, regex and global removal are unsupported.
+
 (dfs-storage)=
 (store-descriptor-dfs)=
 ### Descriptor-based DFS Storage

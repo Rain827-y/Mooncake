@@ -59,6 +59,7 @@
 #include "common/result.h"
 #include "rpc_types.h"
 #include "file_storage.h"
+#include "storage/remote_shared_kv/remote_shared_kv_backend.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
 #include "uds_transport.h"
@@ -1717,6 +1718,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
         }
+        if (client_->remote_shared_kv_backend_ &&
+            file_storage_config.storage_backend_type ==
+                StorageBackendType::kDistributed) {
+            LOG(ERROR) << "MC_STORE_KV_BACKEND conflicts with "
+                          "distributed_storage_backend.";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
@@ -2097,6 +2105,14 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             }
             std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
             local_buffer_region_.reset();
+        }
+        if (client_->remote_shared_kv_backend_) {
+            // Release pending remote writes outside the session lock.
+            decltype(put_sessions_) abandoned;
+            std::lock_guard lock(session_mutex_);
+            remote_get_sizes_.clear();
+            get_sessions_.clear();
+            abandoned.swap(put_sessions_);
         }
         // Keep EGM Release separate from UnmountSegment above. Unmount only
         // removes Master metadata and TE registration; replica copy/move
@@ -3419,6 +3435,11 @@ tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     auto query_result = client_->Query(key);
 
     if (!query_result) {
+        if (client_->remote_shared_kv_backend_ &&
+            query_result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            return client_->remote_shared_kv_backend_->BatchGetSize({&key, 1})
+                .front();
+        }
         return tl::unexpected(query_result.error());
     }
 
@@ -4250,6 +4271,12 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         return nullptr;
     }
 
+    if (client_->remote_shared_kv_backend_) {
+        return batch_get_buffer_internal({key}, client_buffer_allocator,
+                                         heal_dangling_disk_replica)
+            .front();
+    }
+
     // Query the object info
     auto query_result = client_->Query(key);
     if (!query_result) {
@@ -4615,6 +4642,54 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
     return results;
 }
 
+namespace {
+
+// get_batch owns its output buffers. Only this read path needs sizes before
+// it can submit the miss batch to the backend.
+void PrepareRemoteSharedKVBuffers(
+    RemoteSharedKVReads &remote, RemoteSharedKVBackend &backend,
+    const std::vector<ObjectKey> &keys,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &queries,
+    ClientBufferAllocator &allocator,
+    std::vector<std::shared_ptr<BufferHandle>> &results) {
+    std::vector<ObjectKey> misses;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!queries[i] && queries[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+            misses.push_back(keys[i]);
+            indices.push_back(i);
+        }
+    }
+    if (misses.empty()) {
+        return;
+    }
+    const auto sizes = backend.BatchGetSize(misses);
+    if (sizes.size() != misses.size()) {
+        LOG(ERROR) << "Remote shared KV BatchGetSize expected " << misses.size()
+                   << " results, got " << sizes.size() << ".";
+        return;
+    }
+
+    for (size_t i = 0; i < misses.size(); ++i) {
+        if (!sizes[i] || *sizes[i] <= 0 ||
+            static_cast<uint64_t>(*sizes[i]) >
+                std::numeric_limits<size_t>::max()) {
+            continue;
+        }
+        const auto size = static_cast<size_t>(*sizes[i]);
+        auto buffer = allocator.allocate(size);
+        if (!buffer) {
+            continue;
+        }
+        remote.Add(indices[i], keys[indices[i]], {{buffer->ptr(), size}});
+        results[indices[i]] =
+            std::make_shared<BufferHandle>(std::move(*buffer));
+    }
+    remote.Submit(&backend);
+}
+
+}  // namespace
+
 // Implementation of batch_get_buffer_internal method
 std::vector<std::shared_ptr<BufferHandle>>
 RealClient::batch_get_buffer_internal(
@@ -4635,6 +4710,18 @@ RealClient::batch_get_buffer_internal(
 
     // 1. Query metadata for all keys
     auto query_results = client_->BatchQuery(keys);
+
+    RemoteSharedKVReads remote;
+    if (client_->remote_shared_kv_backend_) {
+        auto &allocator = client_buffer_allocator ? client_buffer_allocator
+                                                  : client_buffer_allocator_;
+        if (!allocator) {
+            return final_results;
+        }
+        PrepareRemoteSharedKVBuffers(remote,
+                                     *client_->remote_shared_kv_backend_, keys,
+                                     query_results, *allocator, final_results);
+    }
 
     // 2. Prepare for batch get: filter valid keys and prepare buffers
     struct KeyOp {
@@ -4738,7 +4825,8 @@ RealClient::batch_get_buffer_internal(
             .total_size = total_size});
     }
 
-    if (valid_ops.empty() && disk_ops.empty()) {
+    if (valid_ops.empty() && disk_ops.empty() &&
+        !client_->remote_shared_kv_backend_) {
         return final_results;
     }
 
@@ -5034,6 +5122,12 @@ RealClient::batch_get_buffer_internal(
         }
     }
 
+    remote.Complete([&](size_t i, const auto &result) {
+        if (!result ||
+            *result != static_cast<int64_t>(final_results[i]->size())) {
+            final_results[i].reset();
+        }
+    });
     return final_results;
 }
 
@@ -5599,6 +5693,20 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
     size_t size, bool size_is_buffer_capacity, bool verify_checksum) {
     auto metadata_result = resolve_ranged_read_metadata(key);
     if (!metadata_result) {
+        if (client_ && client_->remote_shared_kv_backend_ &&
+            metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            if (!buffer ||
+                dst_offset > std::numeric_limits<size_t>::max() - size) {
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            const Slice slice{static_cast<char *>(buffer) + dst_offset, size};
+            RemoteSharedKVRequest request{key, {&slice, 1}};
+            if (!size_is_buffer_capacity) {
+                request.offsets = {&src_offset, 1};
+            }
+            return client_->remote_shared_kv_backend_->BatchGet({&request, 1})
+                .front();
+        }
         if ((metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
              metadata_result.error() == ErrorCode::REPLICA_IS_NOT_READY) &&
             src_offset == 0) {
@@ -5667,6 +5775,8 @@ RealClient::get_into_ranges_internal(
 
     std::unordered_map<std::string, tl::expected<RangedReadMetadata, ErrorCode>>
         metadata_cache;
+    RemoteSharedKVReads remote;
+    std::vector<std::pair<size_t, size_t>> remote_groups;
     auto metadata_for = [&](const std::string &key) -> auto & {
         auto found = metadata_cache.find(key);
         if (found != metadata_cache.end()) return found->second;
@@ -5727,6 +5837,27 @@ RealClient::get_into_ranges_internal(
                 continue;
             }
             auto &metadata_result = metadata_for(keys[j]);
+            if (!metadata_result && client_->remote_shared_kv_backend_ &&
+                !direct_only && !query_result_cache &&
+                metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                std::vector<Slice> slices;
+                for (size_t k = 0; k < sizes.size(); ++k) {
+                    if (is_object_range_overflow(dst_offsets[k], sizes[k],
+                                                 capacities[i])) {
+                        break;
+                    }
+                    slices.push_back(
+                        {static_cast<char *>(buffers[i]) + dst_offsets[k],
+                         sizes[k]});
+                }
+                if (slices.size() != sizes.size() || slices.empty()) {
+                    continue;
+                }
+                remote.Add(remote_groups.size(), keys[j], std::move(slices),
+                           src_offsets);
+                remote_groups.emplace_back(i, j);
+                continue;
+            }
             if (!metadata_result) {
                 std::fill(range_results.begin(), range_results.end(),
                           tl::unexpected(metadata_result.error()));
@@ -5934,6 +6065,21 @@ RealClient::get_into_ranges_internal(
         }
     }
 
+    remote.Submit(client_->remote_shared_kv_backend_.get());
+    auto finish_reads = [&] {
+        remote.Complete([&](size_t index, const auto &read) {
+            const auto [i, j] = remote_groups[index];
+            for (size_t k = 0; k < all_sizes[i][j].size(); ++k) {
+                if (read) {
+                    results[i][j][k] = static_cast<int64_t>(all_sizes[i][j][k]);
+                } else {
+                    results[i][j][k] = tl::unexpected(read.error());
+                }
+            }
+        });
+        return std::move(results);
+    };
+
     auto next_refresh_delay = [&]() {
         const auto now = std::chrono::steady_clock::now();
         auto delay = std::chrono::nanoseconds::max();
@@ -6098,7 +6244,9 @@ RealClient::get_into_ranges_internal(
         ++retained;
     }
     memory_transfers.resize(retained);
-    if (memory_transfers.empty()) return results;
+    if (memory_transfers.empty()) {
+        return finish_reads();
+    }
     auto operation = client_->SubmitScatterNative(memory_transfers);
     if (!operation.has_value()) {
         const auto failure =
@@ -6107,7 +6255,7 @@ RealClient::get_into_ranges_internal(
             for (size_t i = 0; i < transfer.lengths.size(); ++i)
                 transfer.on_fragment_complete(i, failure);
         }
-        return results;
+        return finish_reads();
     }
 
     while (true) {
@@ -6120,7 +6268,7 @@ RealClient::get_into_ranges_internal(
         if (!status.IsClock()) break;
         refresh_leases();
     }
-    return results;
+    return finish_reads();
 }
 
 std::vector<std::vector<std::vector<int64_t>>>
@@ -7281,8 +7429,20 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
 
     const auto query_results = client_->BatchQuery(keys);
-    return batch_get_into_internal(keys, buffers, sizes, query_results,
-                                   LocalDiskOffloadReader{});
+    RemoteSharedKVReads remote;
+    if (client_->remote_shared_kv_backend_) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!query_results[i] &&
+                query_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                remote.Add(i, keys[i], {{buffers[i], sizes[i]}});
+            }
+        }
+        remote.Submit(client_->remote_shared_kv_backend_.get());
+    }
+    auto results = batch_get_into_internal(keys, buffers, sizes, query_results,
+                                           LocalDiskOffloadReader{});
+    remote.Complete([&](size_t i, const auto &result) { results[i] = result; });
+    return results;
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -7859,10 +8019,35 @@ std::vector<int> RealClient::batch_get_session_start(
     }
     auto local_endpoints = client_->GetLocalEndpoints();
 
+    std::vector<ObjectKey> misses;
+    if (client_->remote_shared_kv_backend_) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!query_results[i] &&
+                query_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                misses.push_back(keys[i]);
+            }
+        }
+    }
+    std::vector<RemoteSharedKVBackend::Bytes> sizes;
+    if (!misses.empty()) {
+        sizes = client_->remote_shared_kv_backend_->BatchGetSize(misses);
+    }
+    size_t next = 0;
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (client_->remote_shared_kv_backend_) {
+            remote_get_sizes_.erase(keys[i]);
+        }
         if (!query_results[i]) {
             results[i] = static_cast<int>(toInt(query_results[i].error()));
+            if (!misses.empty() &&
+                query_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                const auto &size = sizes[next++];
+                if (size) {
+                    remote_get_sizes_[keys[i]] = static_cast<size_t>(*size);
+                }
+                results[i] = size ? 0 : toInt(size.error());
+            }
             get_sessions_.erase(keys[i]);
             continue;
         }
@@ -7943,7 +8128,7 @@ RealClient::prepare_session_range_read_requests(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
-    std::vector<int> &results) {
+    std::vector<int> &results, RemoteSharedKVReads &remote) {
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
 
@@ -7960,23 +8145,29 @@ RealClient::prepare_session_range_read_requests(
         }
 
         auto session = get_sessions_.find(keys[request_index]);
-        if (session == get_sessions_.end()) continue;
-        if (session->second.IsLeaseExpired(validation_time)) {
-            get_sessions_.erase(session);
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-            continue;
+        const bool from_remote_kv = session == get_sessions_.end();
+        uint64_t replica_size;
+        if (from_remote_kv) {
+            const auto size_it = remote_get_sizes_.find(keys[request_index]);
+            if (size_it == remote_get_sizes_.end()) {
+                continue;
+            }
+            replica_size = size_it->second;
+        } else {
+            if (session->second.IsLeaseExpired(validation_time)) {
+                get_sessions_.erase(session);
+                results[request_index] = toInt(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            if (session->second.replicas.empty() ||
+                (!StoreHcaAffinityEnabled() &&
+                 session->second.replicas.size() != 1)) {
+                results[request_index] = toInt(ErrorCode::INVALID_REPLICA);
+                continue;
+            }
+            replica_size =
+                calculate_total_size(session->second.replicas.front());
         }
-        if (session->second.replicas.empty() ||
-            (!StoreHcaAffinityEnabled() &&
-             session->second.replicas.size() != 1)) {
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
-            continue;
-        }
-
-        const auto &replica = session->second.replicas.front();
-        const uint64_t replica_size = calculate_total_size(replica);
         if (replica_size > std::numeric_limits<size_t>::max()) {
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::BUFFER_OVERFLOW));
@@ -8013,6 +8204,17 @@ RealClient::prepare_session_range_read_requests(
             continue;
         }
 
+        if (from_remote_kv) {
+            std::vector<Slice> slices;
+            slices.reserve(buffers.size());
+            for (size_t j = 0; j < buffers.size(); ++j) {
+                slices.push_back({buffers[j], sizes[j]});
+            }
+            remote.Add(request_index, keys[request_index], std::move(slices),
+                       offsets);
+            continue;
+        }
+        const auto &replica = session->second.replicas.front();
         requests.push_back(SessionRangeReadRequest{
             keys[request_index], request_index, replica, session->second,
             std::vector<void *>(buffers.begin(), buffers.end()),
@@ -8612,8 +8814,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         return results;
     }
 
+    RemoteSharedKVReads remote;
     auto requests = prepare_session_range_read_requests(
-        keys, all_buffers, all_sizes, all_src_offsets, results);
+        keys, all_buffers, all_sizes, all_src_offsets, results, remote);
+    remote.Submit(client_->remote_shared_kv_backend_.get());
     auto read_plan =
         classify_session_range_read_requests(std::move(requests), results);
 
@@ -8622,6 +8826,9 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     execute_session_local_disk_range_reads(read_plan.local_disk_requests,
                                            results);
     execute_session_disk_range_reads(read_plan.disk_requests, results);
+    remote.Complete([&](size_t i, const auto &result) {
+        results[i] = result ? static_cast<int>(*result) : toInt(result.error());
+    });
     return results;
 }
 
@@ -8629,6 +8836,7 @@ int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (const auto &key : keys) {
         get_sessions_.erase(key);
+        remote_get_sizes_.erase(key);
     }
     return 0;
 }
@@ -8679,15 +8887,15 @@ std::vector<int> RealClient::batch_put_session_start(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
 
-    // DFS has no ranged-session write/finalize path. A DFS reservation would
-    // stay PROCESSING until put-start discard while the object looks complete.
-    if (config.dfs_replica_num > 0) {
-        LOG(ERROR) << "batch_put_session_start rejects DFS configs: "
-                   << "session path never writes DFS "
-                   << "(dfs_replica_num=" << config.dfs_replica_num
-                   << ", replica_num=" << config.replica_num << ")";
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    const bool remote =
+        client_->remote_shared_kv_backend_ && config.dfs_replica_num;
+    if (config.dfs_replica_num && !remote) {
+        LOG(ERROR) << "Descriptor DFS does not support ranged session writes.";
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
+    if (remote && (config.dfs_replica_num != 1 || config.replica_num > 1 ||
+                   config.nof_replica_num)) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
     }
 
     // Session writes do not yet assemble and store shared KV values.
@@ -8732,6 +8940,30 @@ std::vector<int> RealClient::batch_put_session_start(
 
     ReplicateConfig start_config = config.ForKeySubset(start_indices);
 
+    std::vector<RemoteSharedKVBackend::Started> writers;
+    if (remote) {
+        start_config.dfs_replica_num = 0;
+        std::vector<size_t> lengths;
+        lengths.reserve(start_indices.size());
+        for (auto i : start_indices) {
+            lengths.push_back(sizes[i]);
+        }
+        writers =
+            client_->remote_shared_kv_backend_->BatchStart(start_keys, lengths);
+        if (!config.replica_num) {
+            std::lock_guard lock(session_mutex_);
+            for (size_t j = 0; j < start_keys.size(); ++j) {
+                if (!writers[j]) {
+                    results[start_indices[j]] = toInt(writers[j].error());
+                    continue;
+                }
+                auto &entry = put_sessions_[start_keys[j]];
+                entry.object_size = start_sizes[j];
+                entry.remote_write = std::move(*writers[j]);
+            }
+            return results;
+        }
+    }
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
@@ -8750,6 +8982,16 @@ std::vector<int> RealClient::batch_put_session_start(
                     has_memory_replica = true;
                     break;
                 }
+            }
+            if (remote && (!writers[j] || !has_memory_replica)) {
+                results[i] = toInt(!writers[j] ? writers[j].error()
+                                               : ErrorCode::INVALID_REPLICA);
+                keys_to_revoke.push_back(keys[i]);
+                std::lock_guard lock(session_mutex_);
+                auto &entry = put_sessions_[keys[i]];
+                entry.replicas = std::move(replicas);
+                entry.writable = false;
+                continue;
             }
             std::optional<ColdWriteRequest> cold_request;
             if (!has_memory_replica) {
@@ -8803,6 +9045,7 @@ std::vector<int> RealClient::batch_put_session_start(
                 .object_size = static_cast<uint64_t>(sizes[i]),
                 .write_mode = write_mode,
                 .cold_request = std::move(cold_request),
+                .remote_write = remote ? std::move(*writers[j]) : nullptr,
             };
         }
     }
@@ -8843,6 +9086,8 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     std::vector<std::vector<uint64_t>> dst_offsets;
     std::vector<size_t> idx_map;
     std::vector<std::string> inflight_keys;
+    std::vector<RemoteSharedKVRequest> remote_requests;
+    std::vector<size_t> remote_indices;
 
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -8859,17 +9104,27 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
                 continue;
             }
             bool overflow = false;
+            size_t total = 0;
             std::vector<Slice> entry_slices;
             std::vector<uint64_t> entry_offsets;
             entry_slices.reserve(buffers.size());
             entry_offsets.reserve(buffers.size());
             for (size_t j = 0; j < buffers.size(); ++j) {
-                if (is_object_range_overflow(
+                if ((!buffers[j] && sizes[j]) ||
+                    is_object_range_overflow(
                         offsets[j], sizes[j],
                         static_cast<size_t>(it->second.object_size))) {
                     overflow = true;
                     break;
                 }
+                if (it->second.remote_write &&
+                    sizes[j] >
+                        static_cast<size_t>(std::numeric_limits<int>::max()) -
+                            total) {
+                    overflow = true;
+                    break;
+                }
+                total += sizes[j];
                 entry_slices.emplace_back(Slice{buffers[j], sizes[j]});
                 entry_offsets.push_back(static_cast<uint64_t>(offsets[j]));
             }
@@ -8883,6 +9138,14 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             slices.push_back(std::move(entry_slices));
             dst_offsets.push_back(std::move(entry_offsets));
             idx_map.push_back(i);
+            if (it->second.remote_write) {
+                remote_requests.push_back({keys[i], slices.back(), offsets,
+                                           it->second.remote_write.get()});
+                remote_indices.push_back(i);
+                if (it->second.replicas.empty()) {
+                    results[i] = static_cast<int64_t>(total);
+                }
+            }
         }
     }
 
@@ -8919,7 +9182,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     for (size_t i = 0; i < cold_requests.size(); ++i) {
         if (cold_requests[i]) {
             cold_indices.push_back(i);
-        } else {
+        } else if (!replicas_per_entry[i].empty()) {
             hot_replicas.push_back(std::move(replicas_per_entry[i]));
             hot_slices.push_back(std::move(slices[i]));
             hot_offsets.push_back(std::move(dst_offsets[i]));
@@ -8949,6 +9212,11 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
         cold_transfer = std::async(std::launch::async, transfer_cold);
     else
         transfer_cold();
+    std::future<std::vector<RemoteSharedKVBackend::Status>> pending;
+    if (!remote_requests.empty()) {
+        pending =
+            client_->remote_shared_kv_backend_->BatchPutAsync(remote_requests);
+    }
     if (!hot_indices.empty()) {
         auto transfer = client_->BatchTransferWriteRanges(
             hot_replicas, hot_slices, hot_offsets);
@@ -8956,6 +9224,19 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             results[hot_indices[i]] = std::move(transfer[i]);
     }
     if (cold_transfer.valid()) cold_transfer.get();
+    if (pending.valid()) {
+        const auto writes = pending.get();
+        std::lock_guard lock(session_mutex_);
+        for (size_t j = 0; j < writes.size(); ++j) {
+            const auto i = remote_indices[j];
+            if (!writes[j]) {
+                results[i] = tl::unexpected(writes[j].error());
+            }
+            if (!results[i]) {
+                put_sessions_.at(keys[i]).remote_failed = true;
+            }
+        }
+    }
     return ToPyResults(results);
 }
 
@@ -8983,6 +9264,47 @@ RealClient::prepare_put_session_finalize(const std::vector<std::string> &keys,
         return true;
     });
     return results;
+}
+
+void RealClient::finish_remote_writes(
+    const std::vector<std::string> &keys,
+    std::vector<tl::expected<void, ErrorCode>> &results, bool publish) {
+    if (!client_->remote_shared_kv_backend_) {
+        return;
+    }
+    std::vector<RemoteSharedKVBackend::WriteHandle> writes;
+    std::vector<size_t> indices;
+    {
+        std::lock_guard lock(session_mutex_);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!results[i]) {
+                continue;
+            }
+            auto &session = put_sessions_.at(keys[i]);
+            if (!session.remote_write) {
+                continue;
+            }
+            if (publish && session.remote_failed) {
+                results[i] = tl::unexpected(ErrorCode::INVALID_WRITE);
+                continue;
+            }
+            writes.push_back(session.remote_write);
+            indices.push_back(i);
+        }
+    }
+    if (writes.empty()) {
+        return;
+    }
+    const auto finished =
+        client_->remote_shared_kv_backend_->BatchFinish(writes, publish);
+    std::lock_guard lock(session_mutex_);
+    for (size_t j = 0; j < finished.size(); ++j) {
+        const auto i = indices[j];
+        results[i] = finished[j];
+        if (!results[i] && results[i].error() == ErrorCode::INVALID_WRITE) {
+            put_sessions_.at(keys[i]).writable = true;
+        }
+    }
 }
 
 void RealClient::revoke_put_session_disks(
@@ -9048,6 +9370,7 @@ std::vector<int> RealClient::batch_put_session_end(
     PutSessionOperation operation(*this, keys.size());
     results = prepare_put_session_finalize(keys, operation);
     revoke_put_session_disks(keys, results);
+    finish_remote_writes(keys, results, true);
     std::vector<std::string> end_keys;
     std::vector<size_t> end_indices;
     std::vector<char> has_nof;
@@ -9065,6 +9388,10 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             const auto &session = put_sessions_.at(keys[i]);
+            if (session.remote_write && session.replicas.empty()) {
+                put_sessions_.erase(keys[i]);
+                continue;
+            }
             if (session.cold_request) {
                 cold_ends.push_back({keys[i],
                                      session.replicas.front()
@@ -9197,10 +9524,19 @@ void RealClient::revoke_put_sessions(
     const std::vector<std::string> &keys,
     std::vector<tl::expected<void, ErrorCode>> &results) {
     revoke_put_session_disks(keys, results);
+    finish_remote_writes(keys, results, false);
     std::vector<std::string> revoke_keys;
     std::vector<size_t> revoke_indices;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i]) {
+            if (client_->remote_shared_kv_backend_) {
+                std::lock_guard lock(session_mutex_);
+                const auto &entry = put_sessions_.at(keys[i]);
+                if (entry.remote_write && entry.replicas.empty()) {
+                    put_sessions_.erase(keys[i]);
+                    continue;
+                }
+            }
             revoke_keys.push_back(keys[i]);
             revoke_indices.push_back(i);
         }
@@ -9459,9 +9795,23 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
+    RemoteSharedKVReads remote;
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        if (client_->remote_shared_kv_backend_ && !query_results[i] &&
+            query_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+            std::vector<Slice> slices;
+            slices.reserve(all_buffers[i].size());
+            for (size_t j = 0; j < all_buffers[i].size(); ++j) {
+                slices.push_back({all_buffers[i][j], all_sizes[i][j]});
+            }
+            remote.Add(i, key, std::move(slices));
+        }
         // Handle query failures
         if (!query_results[i]) {
             const auto error = query_results[i].error();
@@ -9560,10 +9910,12 @@ RealClient::batch_get_into_multi_buffers_internal(
         results.emplace_back(static_cast<int64_t>(total_size));
     }
     // Early return if no valid operations
-    if (valid_operations.empty() && valid_local_disk_ops.empty()) {
+    if (valid_operations.empty() && valid_local_disk_ops.empty() &&
+        !client_->remote_shared_kv_backend_) {
         return results;
     }
 
+    remote.Submit(client_->remote_shared_kv_backend_.get());
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {
         std::vector<std::string> batch_keys;
@@ -9848,6 +10200,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
+    remote.Complete([&](size_t i, const auto &result) { results[i] = result; });
     return results;
 }
 

@@ -41,6 +41,8 @@ struct SharedKvIORequest;
 
 class PutOperation;
 class DistributedStorageBackend;
+class RemoteSharedKVBackend;
+class RemoteSharedKVWrites;
 class RealClient;
 
 std::optional<size_t> GetTransportRegistrationLimit(
@@ -1271,6 +1273,10 @@ class Client {
         const std::vector<Replica::Descriptor>& replica_list,
         Replica::Descriptor& replica) const;
 
+    void ResolveRemoteMisses(
+        const std::vector<ObjectKey>& keys,
+        std::vector<tl::expected<bool, ErrorCode>>& results);
+
     /**
      * @brief Batch put helper methods for structured approach
      */
@@ -1285,6 +1291,10 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
+    void SubmitRemoteSharedKVWrites(const std::vector<PutOperation>& ops,
+                                    RemoteSharedKVWrites& remote);
+    static void CompleteRemoteSharedKVWrites(std::vector<PutOperation>& ops,
+                                             RemoteSharedKVWrites& remote);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
@@ -1311,6 +1321,8 @@ class Client {
     std::optional<ReplicateConfig> PrepareBatchStartConfig(
         const ReplicateConfig& base_config, size_t active_count,
         std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
+
+    tl::expected<void, ErrorCode> InitRemoteSharedKVBackend();
 
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();
@@ -1393,6 +1405,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::unique_ptr<RemoteSharedKVBackend> remote_shared_kv_backend_;
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed

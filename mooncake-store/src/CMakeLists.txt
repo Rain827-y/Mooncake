@@ -123,6 +123,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/remote_shared_kv/file_per_key_backend.cpp
+    storage/remote_shared_kv/staging_buffer_pool.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
@@ -706,6 +708,7 @@ target_link_libraries(
           JsonCpp::JsonCpp
           yaml-cpp
           Mooncake::xxhash
+          OpenSSL::Crypto
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
